@@ -742,7 +742,7 @@ const ReportsModule = {
             });
             const totalOtHours = standardOtHours + hWorkingOtHours + sOtHours;
 
-            const baseSalary = parseFloat(emp.baseSalary || baseSalaries[emp.name] || 0);
+            const baseSalary = DataManager.getEffectiveBaseSalary(emp, year, month, baseSalaries);
             const salaryType = emp.salaryType || 'monthly';
             const perDaySalary = salaryType === 'daily' ? baseSalary : (daysInMonth ? baseSalary / daysInMonth : 0);
             const esiDeduction = (emp.esiDeductionEnabled === true && baseSalary > 0) ? Number((baseSalary * 0.0075).toFixed(2)) : 0;
@@ -937,8 +937,8 @@ const ReportsModule = {
                 // Get employee data
                 const allEmps = await DataManager.getEmployees();
                 const employee = allEmps.find(e => e.name === emp.name);
-                const baseSalary = parseFloat(employee?.baseSalary || baseSalaries[emp.name] || 0);
-                const salaryType = employee?.salaryType || 'monthly';
+                const baseSalary = DataManager.getEffectiveBaseSalary(employee || emp, year, month, baseSalaries);
+                const salaryType = employee?.salaryType || emp.salaryType || 'monthly';
                 const esiDeduction = (employee?.esiDeductionEnabled === true && baseSalary > 0) ? Number((baseSalary * 0.0075).toFixed(2)) : 0;
 
                 // Calculate per day salary
@@ -1181,33 +1181,13 @@ const ReportsModule = {
                     }
                 }
 
-                // Get employee data
                 const employeesList = await DataManager.getEmployees();
-                const employee = employeesList.find(e => e.name === emp.name);
-                const baseSalary = parseFloat(employee?.baseSalary || baseSalaries[emp.name] || 0);
-                const salaryType = employee?.salaryType || 'monthly';
-
-                // Calculate per day salary
-                const avgDaysPerMonth = 30;
-                let avgPerDaySalary;
-                if (salaryType === 'daily') {
-                    avgPerDaySalary = baseSalary;
-                } else {
-                    avgPerDaySalary = baseSalary / avgDaysPerMonth;
-                }
-
-                const totalPaidDays = present + paidLeave + holidays + (halfDays * 0.5);
-                const totalBasePay = totalPaidDays * avgPerDaySalary;
-                const totalOtBreakdown = DataManager.calculateOTPay(
-                    totalOtHours,
-                    baseSalary,
-                    salaryType,
-                    { hWorkingOtHours, perDaySalary: avgPerDaySalary, returnBreakdown: true, settings }
-                );
-                const totalOTPay = totalOtBreakdown.totalPay;
-                const standardOtPay = totalOtBreakdown.standardPay || 0;
-                const hOtPay = totalOtBreakdown.hWorkingPay || 0;
-                const totalSalary = totalBasePay + totalOTPay - totalAdvance;
+                const employee = employeesList.find(e => e.name === emp.name) || emp;
+                const annualPay = DataManager.accumulateSalaryFromAttendance(employee, empAttendance, settings, baseSalaries);
+                const totalOTPay = annualPay.totalOTPay;
+                const standardOtPay = annualPay.standardOtPay || 0;
+                const hOtPay = annualPay.hOtPay || 0;
+                const totalSalary = annualPay.totalBasePay + totalOTPay - totalAdvance;
 
                 return `
                     <div class="summary">
@@ -1328,7 +1308,8 @@ const ReportsModule = {
                 phones: toArray(settings.phones || DataManager.COMPANY_PROFILE.phones)
             };
 
-            const creditDate = payoutDetails ? payoutDetails.creditDate : null;
+            const creditDate = (payoutDetails && payoutDetails.creditDate)
+                || DataManager.inferSalaryCreditDate(year, month, settings);
             const paymentDate = creditDate ? DataManager.formatDateDisplay(creditDate) : new Date().toLocaleDateString('en-IN');
 
             App.showNotification(`Generating payslips for ${employees.length} employees...`, 'info');

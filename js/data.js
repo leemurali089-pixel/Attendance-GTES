@@ -1907,6 +1907,144 @@ const DataManager = {
     },
 
     /**
+     * YYYY-MM-DD when a salary revision starts applying.
+     * Uses revision.date when present; otherwise the first day of effectiveMonth.
+     */
+    _revisionEffectiveYmd(rev) {
+        if (!rev) return '';
+        const raw = String(rev.date || '').trim();
+        const dayMatch = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+        if (dayMatch) return dayMatch[1];
+        const em = String(rev.effectiveMonth || '').slice(0, 7);
+        if (/^\d{4}-\d{2}$/.test(em)) return `${em}-01`;
+        return '';
+    },
+
+    /**
+     * Basic salary in effect for a payroll month, from salaryRevisions.
+     * Latest revision on or before the last day of (year, month) wins.
+     * employee.baseSalary is the live/current rate and must not be used for past months.
+     */
+    getEffectiveBaseSalary(employee, year, month, fallbackMap) {
+        const name = employee && employee.name;
+        const live = parseFloat(employee?.baseSalary || (fallbackMap && name ? fallbackMap[name] : 0) || 0) || 0;
+        const revisions = Array.isArray(employee?.salaryRevisions) ? employee.salaryRevisions : [];
+        if (!revisions.length) return live;
+
+        const y = Number(year);
+        const m = Number(month);
+        if (!Number.isFinite(y) || !Number.isFinite(m)) return live;
+
+        const lastDay = new Date(y, m + 1, 0).getDate();
+        const asOf = `${y}-${String(m + 1).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+
+        const dated = revisions.map(rev => ({
+            ymd: this._revisionEffectiveYmd(rev),
+            ts: Date.parse(rev.changedAt || 0) || 0,
+            newSalary: Number(rev.newSalary),
+            oldSalary: Number(rev.oldSalary)
+        })).filter(r => r.ymd);
+
+        if (!dated.length) return live;
+
+        dated.sort((a, b) => {
+            if (a.ymd !== b.ymd) return a.ymd < b.ymd ? -1 : 1;
+            return a.ts - b.ts;
+        });
+
+        let applied = null;
+        for (let i = 0; i < dated.length; i++) {
+            if (dated[i].ymd <= asOf) applied = dated[i];
+            else break;
+        }
+
+        if (applied && Number.isFinite(applied.newSalary)) return applied.newSalary;
+        const first = dated[0];
+        if (first && Number.isFinite(first.oldSalary)) return first.oldSalary;
+        return live;
+    },
+
+    /**
+     * Sum earned basic + OT across attendance records using each month's effective basic.
+     */
+    accumulateSalaryFromAttendance(employee, records, settings, fallbackMap) {
+        const salaryType = employee?.salaryType || 'monthly';
+        const buckets = new Map();
+        (records || []).forEach(record => {
+            const d = new Date(record.date);
+            if (Number.isNaN(d.getTime())) return;
+            const year = d.getFullYear();
+            const month = d.getMonth();
+            const key = `${year}-${month}`;
+            if (!buckets.has(key)) {
+                buckets.set(key, {
+                    year,
+                    month,
+                    present: 0,
+                    paidLeave: 0,
+                    holidays: 0,
+                    hWorking: 0,
+                    halfDays: 0,
+                    standardOtHours: 0,
+                    hWorkingOtHours: 0,
+                    sOtHours: 0
+                });
+            }
+            const b = buckets.get(key);
+            const isHolidayRecordOt = record.overTime === 'H-Working' || record.overTime === 'Holiday working';
+            let finalStatus = record.status;
+            if (record.status === 'H-Working' && isHolidayRecordOt) finalStatus = 'Holiday';
+            switch (finalStatus) {
+                case 'Present': b.present++; break;
+                case 'Paid Leave': b.paidLeave++; break;
+                case 'Half Day': b.halfDays++; break;
+                case 'Holiday': b.holidays++; break;
+                case 'H-Working': b.hWorking++; break;
+            }
+            const hours = parseFloat(record.otHours || 0) || 0;
+            const isSunday = this.isSunday(d);
+            const isHoliday = this.isHoliday(d);
+            if (record.status === 'H-Working') {
+                if (isHolidayRecordOt) b.hWorkingOtHours += hours;
+                else if (record.overTime === 'Yes') b.standardOtHours += hours;
+            } else if (isSunday && !isHoliday && record.status === 'Present') {
+                b.sOtHours += hours;
+            } else {
+                b.standardOtHours += hours;
+            }
+        });
+
+        let totalBasePay = 0;
+        let totalOTPay = 0;
+        let standardOtPay = 0;
+        let hOtPay = 0;
+        buckets.forEach(b => {
+            const baseSalary = this.getEffectiveBaseSalary(employee, b.year, b.month, fallbackMap);
+            const daysInMonth = this.getDaysInMonth(b.year, b.month);
+            const perDay = salaryType === 'daily' ? baseSalary : (daysInMonth ? baseSalary / daysInMonth : 0);
+            const paidDays = salaryType === 'daily'
+                ? b.present + b.hWorking + (b.halfDays * 0.5)
+                : b.present + b.paidLeave + b.holidays + (b.halfDays * 0.5) + 2 * b.hWorking;
+            totalBasePay += paidDays * perDay;
+            const ot = this.calculateOTPay(
+                b.standardOtHours + b.hWorkingOtHours + b.sOtHours,
+                baseSalary,
+                salaryType,
+                {
+                    hWorkingOtHours: b.hWorkingOtHours,
+                    sOtHours: b.sOtHours,
+                    returnBreakdown: true,
+                    settings
+                }
+            );
+            totalOTPay += ot.totalPay || 0;
+            standardOtPay += ot.standardPay || 0;
+            hOtPay += (ot.hWorkingPay || 0) + (ot.sOtPay || 0);
+        });
+        return { totalBasePay, totalOTPay, standardOtPay, hOtPay };
+    },
+
+    /**
      * Delete a salary revision by id and recalculate current base salary.
      * If the latest revision is removed, employee.baseSalary rolls back to the previous revision value.
      */
@@ -2394,21 +2532,21 @@ const DataManager = {
         const settings = await this.getSettings();
         const key = `${year}_${month}`;
 
-        // 1. Remove debited advances for selected employees
+        // 1. Remove debited advances for selected employees (including 0-amount records)
         if (settings.debitedAdvances) {
             employeeNames.forEach(empName => {
                 const k = `${empName}_${year}_${month}`;
-                if (settings.debitedAdvances[k]) {
+                if (Object.prototype.hasOwnProperty.call(settings.debitedAdvances, k)) {
                     delete settings.debitedAdvances[k];
                 }
             });
         }
 
-        // 2. Remove waived advances for selected employees
+        // 2. Remove waived advances for selected employees (including 0-amount records)
         if (settings.waivedAdvances) {
             employeeNames.forEach(empName => {
                 const k = `${empName}_${year}_${month}`;
-                if (settings.waivedAdvances[k]) {
+                if (Object.prototype.hasOwnProperty.call(settings.waivedAdvances, k)) {
                     delete settings.waivedAdvances[k];
                 }
             });
@@ -2585,8 +2723,17 @@ const DataManager = {
 
     formatDateDisplay(date) {
         if (!date) return '';
-        const d = new Date(date);
         const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const raw = String(date).trim();
+        const ymd = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (ymd) {
+            const monthIdx = Number(ymd[2]) - 1;
+            if (monthIdx >= 0 && monthIdx <= 11) {
+                return `${Number(ymd[3])} ${months[monthIdx]} ${ymd[1]}`;
+            }
+        }
+        const d = new Date(date);
+        if (Number.isNaN(d.getTime())) return '';
         return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
     },
 
@@ -3016,16 +3163,268 @@ const DataManager = {
         console.log(`Updated salary payout for ${year}-${month}. Done: ${allMonthlyPaid}`);
     },
 
+    _payoutNameEquals(a, b) {
+        return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+    },
+
+    _parseEmployeeMonthKey(key) {
+        const m = String(key || '').match(/^(.*)_(\d{4})_(\d{1,2})$/);
+        if (!m) return null;
+        return { name: m[1], year: Number(m[2]), month: Number(m[3]) };
+    },
+
+    _attendanceYearMonthKey(record) {
+        const raw = String((record && record.date) || '').trim();
+        const ymd = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (ymd) return `${Number(ymd[1])}_${Number(ymd[2]) - 1}`;
+        const d = new Date(record && record.date);
+        if (Number.isNaN(d.getTime())) return '';
+        return `${d.getFullYear()}_${d.getMonth()}`;
+    },
+
+    _monthIndex(year, month) {
+        return Number(year) * 12 + Number(month);
+    },
+
+    _fromMonthIndex(idx) {
+        return { year: Math.floor(idx / 12), month: idx % 12 };
+    },
+
+    employeeIncludedInPayoutRecord(record, employeeName) {
+        if (!record || !employeeName) return false;
+        const names = Array.isArray(record.employees) ? record.employees : [];
+        if (names.some(n => this._payoutNameEquals(n, employeeName))) return true;
+        if (record.individualPayouts) {
+            return Object.keys(record.individualPayouts).some(n => this._payoutNameEquals(n, employeeName));
+        }
+        return false;
+    },
+
+    /**
+     * Months the company ran payroll: payout headers, debit/waiver keys,
+     * plus single-month holes between two paid months (e.g. Jan 2026 between Dec and Feb).
+     */
+    getCompanyPayrollMonthKeys(settings) {
+        const settingsObj = settings || {};
+        const keys = new Set();
+        Object.keys(settingsObj.salaryPayouts || {}).forEach(k => {
+            if (/^\d{4}_\d{1,2}$/.test(k)) keys.add(k);
+        });
+        const addAdvanceKeys = (bag) => {
+            Object.keys(bag || {}).forEach(k => {
+                const parsed = this._parseEmployeeMonthKey(k);
+                if (!parsed || parsed.month < 0 || parsed.month > 11) return;
+                keys.add(`${parsed.year}_${parsed.month}`);
+            });
+        };
+        addAdvanceKeys(settingsObj.debitedAdvances);
+        addAdvanceKeys(settingsObj.waivedAdvances);
+
+        const idxs = [...keys].map(k => {
+            const [y, m] = k.split('_').map(Number);
+            return this._monthIndex(y, m);
+        }).sort((a, b) => a - b);
+        if (idxs.length) {
+            for (let i = idxs[0]; i <= idxs[idxs.length - 1]; i++) {
+                const hole = this._fromMonthIndex(i);
+                keys.add(`${hole.year}_${hole.month}`);
+            }
+        }
+        return keys;
+    },
+
+    /**
+     * Credit date for a payroll month. Uses the stored date when present;
+     * otherwise the typical next-month payday from other payouts (usually the 7th).
+     */
+    inferSalaryCreditDate(year, month, settings) {
+        const payouts = (settings && settings.salaryPayouts) || {};
+        const stored = payouts[`${year}_${month}`] && payouts[`${year}_${month}`].creditDate;
+        if (stored) return stored;
+
+        const days = [];
+        Object.entries(payouts).forEach(([key, rec]) => {
+            if (!rec || !rec.creditDate) return;
+            const parts = String(key).split('_');
+            if (parts.length !== 2) return;
+            const y = Number(parts[0]);
+            const m = Number(parts[1]);
+            const cred = String(rec.creditDate).slice(0, 10);
+            const match = cred.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+            if (!match) return;
+            const next = new Date(y, m + 1, 1);
+            if (Number(match[1]) === next.getFullYear() && Number(match[2]) === next.getMonth() + 1) {
+                days.push(Number(match[3]));
+            }
+        });
+        days.sort((a, b) => a - b);
+        const typicalDay = days.length ? days[Math.floor(days.length / 2)] : 7;
+        const lastDay = new Date(year, month + 2, 0).getDate();
+        const day = Math.min(Math.max(typicalDay, 1), lastDay);
+        const next = new Date(year, month + 1, day);
+        return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    },
+
+    /**
+     * Salary payslip months for one employee.
+     * Uses payout lists, debit/waiver records, and attendance in gap months
+     * (Jan 2026 between Dec and Feb) so lost payout headers still appear.
+     */
+    getEmployeeSalaryPayslipEntries(employeeName, settings, attendanceRecords) {
+        const settingsObj = settings || {};
+        const map = new Map();
+        const payouts = settingsObj.salaryPayouts || {};
+
+        Object.entries(payouts).forEach(([key, rec]) => {
+            const parts = String(key).split('_');
+            if (parts.length !== 2) return;
+            const year = Number(parts[0]);
+            const month = Number(parts[1]);
+            if (!Number.isFinite(year) || !Number.isFinite(month) || month < 0 || month > 11) return;
+            if (!this.employeeIncludedInPayoutRecord(rec, employeeName)) return;
+            let amount = null;
+            if (rec.individualPayouts) {
+                const hit = Object.entries(rec.individualPayouts).find(([n]) => this._payoutNameEquals(n, employeeName));
+                if (hit) amount = hit[1];
+            }
+            map.set(`${year}_${month}`, {
+                year,
+                month,
+                creditDate: rec.creditDate || this.inferSalaryCreditDate(year, month, settingsObj),
+                amount,
+                source: 'payout'
+            });
+        });
+
+        const addFromAdvanceMap = (bag) => {
+            Object.keys(bag || {}).forEach(k => {
+                const parsed = this._parseEmployeeMonthKey(k);
+                if (!parsed || !this._payoutNameEquals(parsed.name, employeeName)) return;
+                if (!Number.isFinite(parsed.year) || parsed.month < 0 || parsed.month > 11) return;
+                const id = `${parsed.year}_${parsed.month}`;
+                if (map.has(id)) return;
+                map.set(id, {
+                    year: parsed.year,
+                    month: parsed.month,
+                    creditDate: this.inferSalaryCreditDate(parsed.year, parsed.month, settingsObj),
+                    amount: null,
+                    source: 'advance'
+                });
+            });
+        };
+        addFromAdvanceMap(settingsObj.debitedAdvances);
+        addFromAdvanceMap(settingsObj.waivedAdvances);
+
+        const companyMonths = this.getCompanyPayrollMonthKeys(settingsObj);
+        const empMonths = new Set();
+        (attendanceRecords || []).forEach(rec => {
+            if (!this._payoutNameEquals(rec.employee, employeeName)) return;
+            const ym = this._attendanceYearMonthKey(rec);
+            if (ym) empMonths.add(ym);
+        });
+        companyMonths.forEach(id => {
+            if (!empMonths.has(id) || map.has(id)) return;
+            const [year, month] = id.split('_').map(Number);
+            map.set(id, {
+                year,
+                month,
+                creditDate: this.inferSalaryCreditDate(year, month, settingsObj),
+                amount: null,
+                source: 'gap'
+            });
+        });
+
+        map.forEach(entry => {
+            if (!entry.creditDate) {
+                entry.creditDate = this.inferSalaryCreditDate(entry.year, entry.month, settingsObj);
+            }
+        });
+
+        return Array.from(map.values()).sort((a, b) => (b.year - a.year) || (b.month - a.month));
+    },
+
+    /**
+     * Recreate missing month payout headers (e.g. Jan 2026, Apr 2026) when
+     * attendance or advance records show the month was processed but salaryPayouts was lost.
+     */
+    async healMissingSalaryPayoutRecords() {
+        const settings = await this.getSettings();
+        if (!settings.salaryPayouts) settings.salaryPayouts = {};
+        const attendance = await this.getAttendance();
+        const monthNames = new Map();
+
+        const addName = (id, name) => {
+            if (!name || !id) return;
+            if (!monthNames.has(id)) monthNames.set(id, new Set());
+            monthNames.get(id).add(name);
+        };
+
+        Object.entries(settings.salaryPayouts).forEach(([id, rec]) => {
+            (rec && rec.employees || []).forEach(n => addName(id, n));
+        });
+        ['debitedAdvances', 'waivedAdvances'].forEach(bag => {
+            Object.keys(settings[bag] || {}).forEach(k => {
+                const parsed = this._parseEmployeeMonthKey(k);
+                if (!parsed) return;
+                addName(`${parsed.year}_${parsed.month}`, parsed.name);
+            });
+        });
+        (attendance || []).forEach(rec => {
+            const ym = this._attendanceYearMonthKey(rec);
+            if (ym) addName(ym, rec.employee);
+        });
+
+        const spanKeys = this.getCompanyPayrollMonthKeys(settings);
+        let changed = false;
+        spanKeys.forEach(id => {
+            const names = [...(monthNames.get(id) || [])];
+            if (!names.length) return;
+            const [year, month] = id.split('_').map(Number);
+            const existing = settings.salaryPayouts[id];
+            const creditDate = (existing && existing.creditDate)
+                || this.inferSalaryCreditDate(year, month, settings);
+            if (existing) {
+                if (!existing.creditDate) {
+                    existing.creditDate = creditDate;
+                    changed = true;
+                }
+                return;
+            }
+
+            settings.salaryPayouts[id] = {
+                done: true,
+                creditDate,
+                generatedAt: new Date().toISOString(),
+                employees: names,
+                individualPayouts: {},
+                totalPaid: 0
+            };
+            changed = true;
+        });
+
+        if (changed) await this.saveSettings(settings);
+        return changed;
+    },
+
+    async ensureSalaryPayoutRecordsHealed() {
+        if (this._payoutHealDone) return;
+        this._payoutHealDone = true;
+        try {
+            await this.healMissingSalaryPayoutRecords();
+        } catch (err) {
+            this._payoutHealDone = false;
+            console.warn('Could not restore missing salary payout months', err);
+        }
+    },
+
     /**
      * Check if a specific employee has been paid in a month
      */
     async isEmployeePaidInMonth(employeeName, year, month) {
-        const details = await this.getSalaryPayoutDetails(year, month);
-        if (!details) return false;
-        if (Array.isArray(details.employees)) {
-            return details.employees.includes(employeeName);
-        }
-        return details.done === true;
+        const settings = await this.getSettings();
+        const attendance = await this.getAttendance();
+        return this.getEmployeeSalaryPayslipEntries(employeeName, settings, attendance)
+            .some(entry => entry.year === Number(year) && entry.month === Number(month));
     },
 
     /**

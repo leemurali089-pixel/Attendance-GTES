@@ -8,6 +8,9 @@ const SalaryModule = {
     currentRenderId: 0,
 
     async load() {
+        if (typeof DataManager.ensureSalaryPayoutRecordsHealed === 'function') {
+            await DataManager.ensureSalaryPayoutRecordsHealed();
+        }
         await this.renderSalaryView();
     },
 
@@ -337,8 +340,9 @@ const SalaryModule = {
         // OPTIMIZATION: Use pre-grouped attendance from map
         const empAttendance = context.attendanceMap.get(emp.name) || [];
 
-        // Get base salary from employee record or settings (for backward compatibility)
-        const baseSalary = parseFloat(emp.baseSalary || context.baseSalaries[emp.name] || 0);
+        // Basic pay as of the selected month (salary hike date), not the live current rate
+        const liveSalary = parseFloat(emp.baseSalary || context.baseSalaries[emp.name] || 0) || 0;
+        const baseSalary = DataManager.getEffectiveBaseSalary(emp, this.currentYear, this.currentMonth, context.baseSalaries);
         const salaryType = emp.salaryType || 'monthly';
 
         // For daily-paid employees, calculate accumulated unpaid days
@@ -492,7 +496,7 @@ const SalaryModule = {
                     ${this.formatCurrency(baseSalary)}
                     <small class="text-muted d-block">(${salaryType === 'daily' ? 'Daily' : 'Monthly'})</small>
                     ${esiDeduction > 0 ? `<small class="text-warning d-block">ESI: -${this.formatCurrency(esiDeduction)}</small>` : ''}
-                    <button class="btn btn-sm btn-link p-0 ms-1" onclick="SalaryModule.setBaseSalary('${emp.name}', ${baseSalary}, '${salaryType}')" title="Edit">
+                    <button class="btn btn-sm btn-link p-0 ms-1" onclick="SalaryModule.editBaseSalary('${emp.name.replace(/'/g, "\\'")}', ${liveSalary})" title="Edit current salary">
                         <i class="bi bi-pencil"></i>
                     </button>
                 </td>
@@ -572,7 +576,7 @@ const SalaryModule = {
                         <i class="bi bi-eye"></i> View
                     </button>
                     ${context.canManage ? `
-                    <button class="btn btn-sm btn-primary ms-1" onclick="SalaryModule.editBaseSalary('${emp.name.replace(/'/g, "\\'")}', ${baseSalary})">
+                    <button class="btn btn-sm btn-primary ms-1" onclick="SalaryModule.editBaseSalary('${emp.name.replace(/'/g, "\\'")}', ${liveSalary})">
                         <i class="bi bi-pencil"></i> Edit
                     </button>
                     ` : ''}
@@ -645,7 +649,7 @@ const SalaryModule = {
         const attendance = await DataManager.getAttendanceByMonth(this.currentYear, this.currentMonth);
         const empAttendance = attendance.filter(a => a.employee === employee.name);
         const settings = await DataManager.getSettings();
-        const baseSalary = parseFloat(employee.baseSalary || settings.baseSalaries?.[employee.name] || 0);
+        const baseSalary = DataManager.getEffectiveBaseSalary(employee, this.currentYear, this.currentMonth, settings.baseSalaries);
 
         // Calculate components (simplified for brevity, should match _generateRowHTML)
         // ... (This is duplication, but refactoring _generateRowHTML is risky now)

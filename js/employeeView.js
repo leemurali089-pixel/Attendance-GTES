@@ -332,8 +332,7 @@ const EmployeeViewModule = {
         const settings = await DataManager.getSettings();
         const baseSalaries = settings.baseSalaries || {};
 
-        // Get base salary from employee record or settings
-        const baseSalary = parseFloat(employee?.baseSalary || baseSalaries[this.currentEmployee] || 0);
+        const baseSalary = DataManager.getEffectiveBaseSalary(employee, year, month, baseSalaries);
         const salaryType = employee?.salaryType || 'monthly';
 
         // Calculate per day salary based on type
@@ -650,34 +649,12 @@ const EmployeeViewModule = {
         const settings = await DataManager.getSettings();
         const baseSalaries = settings.baseSalaries || {};
 
-        // Get base salary from employee record or settings
-        const baseSalary = parseFloat(employee?.baseSalary || baseSalaries[this.currentEmployee] || 0);
-        const salaryType = employee?.salaryType || 'monthly';
-
-        // Calculate total salary
-        const avgDaysPerMonth = 30;
-        let avgPerDaySalary;
-        if (salaryType === 'daily') {
-            avgPerDaySalary = baseSalary;
-        } else {
-            avgPerDaySalary = baseSalary / avgDaysPerMonth;
-        }
-
-        const totalPaidDays = salaryType === 'daily'
-            ? present + hWorking + (halfDays * 0.5)
-            : present + paidLeave + holidays + (halfDays * 0.5) + 2 * hWorking;
-        const totalBasePay = totalPaidDays * avgPerDaySalary;
+        const annualPay = DataManager.accumulateSalaryFromAttendance(employee, attendance, settings, baseSalaries);
         const totalOtHours = standardOtHours + hWorkingOtHours;
-        const annualOtBreakdown = DataManager.calculateOTPay(
-            totalOtHours,
-            baseSalary,
-            salaryType,
-            { hWorkingOtHours, perDaySalary: avgPerDaySalary, returnBreakdown: true, settings: settings }
-        );
-        const totalOTPay = annualOtBreakdown.totalPay;
-        const annualStandardOtPay = annualOtBreakdown.standardPay || 0;
-        const annualHWorkingOtPay = annualOtBreakdown.hWorkingPay || 0;
-        totalSalary = totalBasePay + totalOTPay - totalAdvance;
+        const totalOTPay = annualPay.totalOTPay;
+        const annualStandardOtPay = annualPay.standardOtPay || 0;
+        const annualHWorkingOtPay = annualPay.hOtPay || 0;
+        totalSalary = annualPay.totalBasePay + totalOTPay - totalAdvance;
 
         const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -887,27 +864,53 @@ const EmployeeViewModule = {
     },
 
     async renderPayslipsView() {
-        const salaryPayouts = (await DataManager.getSettings()).salaryPayouts || {};
+        if (typeof DataManager.ensureSalaryPayoutRecordsHealed === 'function') {
+            await DataManager.ensureSalaryPayoutRecordsHealed();
+        }
+        const settings = await DataManager.getSettings();
         const bonusPayouts = await DataManager.getBonusPayouts();
         const employeeName = this.currentEmployee;
 
         const history = [];
 
-        // Process Salary Payouts
+        // Process Salary Payouts — include months paid for this employee even if
+        // the company-wide "done" flag is false or the payout header record is missing.
         const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        Object.entries(salaryPayouts).forEach(([key, data]) => {
-            if (data.done && data.employees && data.employees.includes(employeeName)) {
-                const [year, month] = key.split('_').map(Number);
-                history.push({
-                    type: 'Salary',
-                    date: new Date(year, month, 1),
-                    label: `Salary - ${months[month]} ${year}`,
-                    displayDate: data.creditDate ? DataManager.formatDateDisplay(data.creditDate) : '-',
-                    amount: '-', // Net salary calculation requires heavy fetching, skipping for list view
-                    details: { year, month }
-                });
+        const attendance = await DataManager.getAttendance();
+        const salaryEntries = DataManager.getEmployeeSalaryPayslipEntries(employeeName, settings, attendance);
+        const salaryHistory = await Promise.all(salaryEntries.map(async (entry) => {
+            let amountNum = (entry.amount === null || entry.amount === undefined || entry.amount === '')
+                ? NaN
+                : Number(entry.amount);
+            try {
+                if (typeof ReportsModule !== 'undefined' && typeof ReportsModule.getSalaryPayoutData === 'function') {
+                    const rows = await ReportsModule.getSalaryPayoutData(entry.year, entry.month, [employeeName]);
+                    const row = Array.isArray(rows)
+                        ? (rows.find(r => r.name === employeeName) || rows[0])
+                        : null;
+                    const computed = row
+                        ? Number(row.netSalary ?? row.salaryBeforeAdvance)
+                        : NaN;
+                    if (Number.isFinite(computed)) amountNum = computed;
+                }
+            } catch (err) {
+                console.warn('Payslip amount lookup failed', employeeName, entry, err);
             }
-        });
+            const creditDate = entry.creditDate
+                || (typeof DataManager.inferSalaryCreditDate === 'function'
+                    ? DataManager.inferSalaryCreditDate(entry.year, entry.month, settings)
+                    : '');
+            const displayDate = creditDate ? DataManager.formatDateDisplay(creditDate) : '-';
+            return {
+                type: 'Salary',
+                date: new Date(entry.year, entry.month, 1),
+                label: `Salary - ${months[entry.month]} ${entry.year}`,
+                displayDate: displayDate || '-',
+                amount: Number.isFinite(amountNum) ? this.formatCurrency(amountNum) : '-',
+                details: { year: entry.year, month: entry.month }
+            };
+        }));
+        history.push(...salaryHistory);
 
         // Process Bonus Payouts
         bonusPayouts.forEach(batch => {
