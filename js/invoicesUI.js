@@ -4,10 +4,35 @@
  * Integrated with Synced Data (Customers, Inventory)
  */
 const InvoicesUI = {
-    _salesListVisibleLimit: 150,
+    // Render caps: with ~3,000 invoices, building DOM rows for every record
+    // freezes the UI. Lists render one page; counts/totals/search/filter
+    // always run over the full filtered set. "Load more" grows the page.
+    _listPageSize: 50,
+    _listLoadMoreStep: 100,
+    _salesListVisibleLimit: 50,
     _salesSkipLimitReset: false,
-    _purchaseListVisibleLimit: 150,
+    _dcListVisibleLimit: 50,
+    _purchaseListVisibleLimit: 50,
     _purchaseSkipLimitReset: false,
+
+    /** Page slice for rendering only — never mutates or drops source rows. */
+    _pageRows(rows, limit) {
+        const list = Array.isArray(rows) ? rows : [];
+        const cap = Math.max(this._listPageSize, limit || this._listPageSize);
+        return list.slice(0, Math.min(list.length, cap));
+    },
+
+    /** Set of invoice numbers referenced by credit-note / sales-return docs (O(n) badge lookup). */
+    _creditNoteRefSet(docs) {
+        const refs = new Set();
+        (docs || []).forEach(cn => {
+            const ref = String(
+                cn?.referenceNo || cn?.refNo || cn?.invoiceRef || cn?.salesInvoiceRef || cn?.baseInvoiceNo || ''
+            ).trim();
+            if (ref) refs.add(ref);
+        });
+        return refs;
+    },
 
     /** `businessAnalytics.js` assigns `window.BusinessAnalytics`; use that so ledger works regardless of script tag order. */
     _ba() {
@@ -640,7 +665,13 @@ const InvoicesUI = {
     },
 
     loadMoreSalesInvoices() {
-        this._salesListVisibleLimit = (this._salesListVisibleLimit || 150) + 150;
+        this._salesListVisibleLimit = (this._salesListVisibleLimit || this._listPageSize) + this._listLoadMoreStep;
+        this._salesSkipLimitReset = true;
+        this.updateTable();
+    },
+
+    loadMoreDcInvoices() {
+        this._dcListVisibleLimit = (this._dcListVisibleLimit || this._listPageSize) + this._listLoadMoreStep;
         this._salesSkipLimitReset = true;
         this.updateTable();
     },
@@ -665,7 +696,7 @@ const InvoicesUI = {
     },
 
     loadMorePurchases() {
-        this._purchaseListVisibleLimit = (this._purchaseListVisibleLimit || 150) + 150;
+        this._purchaseListVisibleLimit = (this._purchaseListVisibleLimit || this._listPageSize) + this._listLoadMoreStep;
         this._purchaseSkipLimitReset = true;
         this.updatePurchasesTable();
     },
@@ -1042,7 +1073,8 @@ const InvoicesUI = {
 
     _updateTableImpl() {
         if (!this._salesSkipLimitReset) {
-            this._salesListVisibleLimit = 150;
+            this._salesListVisibleLimit = this._listPageSize;
+            this._dcListVisibleLimit = this._listPageSize;
         }
         this._salesSkipLimitReset = false;
 
@@ -1071,7 +1103,10 @@ const InvoicesUI = {
         const statusFilter = this.currentStatusFilter;
         const linkFilter = this.currentVoucherLinkFilter || 'all';
         const range = this._salesLedgerRangeFromFilters(fyFilter, calMonth);
-        const allocMap = (typeof VoucherManager !== 'undefined' && VoucherManager.getVoucherAllocationsMap)
+        // Allocations map is only needed for the voucher-link filter; building
+        // it on every render over thousands of vouchers is wasted work.
+        const allocMap = (linkFilter !== 'all'
+            && typeof VoucherManager !== 'undefined' && VoucherManager.getVoucherAllocationsMap)
             ? VoucherManager.getVoucherAllocationsMap(null, 'receipt')
             : new Map();
 
@@ -1159,7 +1194,9 @@ const InvoicesUI = {
             } else {
                 const dcLabelMap = { all: 'All', bookkeeper: 'BookKeeper Import', created: 'Created DC', auto: 'Auto (from Invoice)' };
                 const dcPending = dcRows.reduce((s, inv) => s + (inv.balance || 0), 0);
-                const dcRowsHtml = dcRows.map(inv => {
+                // Render cap only: badge/pending above use full dcRows.
+                const dcRowsPage = this._pageRows(dcRows, this._dcListVisibleLimit);
+                const dcRowsHtml = dcRowsPage.map(inv => {
                     const srcType = this._dcSourceType(inv);
                     const srcBadge = srcType === 'bookkeeper'
                         ? '<span class="badge bg-info ms-1" title="Imported from BookKeeper">BK</span>'
@@ -1206,6 +1243,10 @@ const InvoicesUI = {
                                 <tbody>${dcRowsHtml}</tbody>
                             </table>
                         </div>
+                        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 px-2 py-2 small text-body-secondary">
+                            <span>Showing ${dcRowsPage.length} of ${dcRows.length} DC rows</span>
+                            ${dcRows.length > dcRowsPage.length ? '<button type="button" class="btn btn-sm btn-outline-info" onclick="InvoicesUI.loadMoreDcInvoices()">Load more DC</button>' : ''}
+                        </div>
                     </div>`;
             }
         }
@@ -1250,8 +1291,7 @@ const InvoicesUI = {
 
         this._applySalesSort(forTable, getLedgerDueForInv, canComputeRowLedgerDue);
 
-        const pageLimit = Math.min(forTable.length, Math.max(50, this._salesListVisibleLimit || 150));
-        const forTablePage = forTable.slice(0, pageLimit);
+        const forTablePage = this._pageRows(forTable, this._salesListVisibleLimit);
 
         const salesReturnDocs = invoices.filter(x => {
             const t = String(x?.type || '').toLowerCase();
@@ -1262,15 +1302,10 @@ const InvoicesUI = {
                 bk.includes('credit note') ||
                 bk.includes('sales return');
         });
+        const creditRefSet = this._creditNoteRefSet(salesReturnDocs);
         const hasCreditAdjustment = (inv) => {
             const baseNo = String(inv?.invoiceNo || inv?.id || '').trim();
-            if (!baseNo) return false;
-            return salesReturnDocs.some(cn => {
-                const ref = String(
-                    cn?.referenceNo || cn?.refNo || cn?.invoiceRef || cn?.salesInvoiceRef || cn?.baseInvoiceNo || ''
-                ).trim();
-                return ref && ref === baseNo;
-            });
+            return !!baseNo && creditRefSet.has(baseNo);
         };
 
         const html = `
@@ -3779,7 +3814,7 @@ const InvoicesUI = {
 
     _updatePurchasesTableImpl() {
         if (!this._purchaseSkipLimitReset) {
-            this._purchaseListVisibleLimit = 150;
+            this._purchaseListVisibleLimit = this._listPageSize;
         }
         this._purchaseSkipLimitReset = false;
 
@@ -3849,7 +3884,9 @@ const InvoicesUI = {
         const pendingCount = filtered.filter(p => p.balance > 0.05).length;
         let outstandingParties = new Set(filtered.filter(p => p.balance > 0.05).map(p => p.vendor)).size;
         const pba = this._ba();
-        if (pba && pba.getAccountLedger) {
+        // Same guard as sales: per-party ledger over a huge filtered set is
+        // the slow path; large views use the balance sums computed above.
+        if (pba && pba.getAccountLedger && filtered.length <= 80) {
             const range = this._purchaseLedgerRangeFromFilters(fyPurchase);
             const partyMap = new Map();
             filtered.forEach(p => {
@@ -3886,8 +3923,7 @@ const InvoicesUI = {
 
         this._applyPurchasesSort(filtered);
 
-        const pLimit = Math.min(filtered.length, Math.max(50, this._purchaseListVisibleLimit || 150));
-        const filteredPage = filtered.slice(0, pLimit);
+        const filteredPage = this._pageRows(filtered, this._purchaseListVisibleLimit);
 
         const html = `
             <table class="table table-dark table-hover align-middle border-secondary">
@@ -4935,3 +4971,4 @@ const InvoicesUI = {
 };
 
 window.InvoicesUI = InvoicesUI;
+if (typeof module !== 'undefined' && module.exports) module.exports = InvoicesUI;
