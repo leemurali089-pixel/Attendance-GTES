@@ -37,7 +37,7 @@ const SyncManager = {
 
         // Heavy startup work is deferred until after the UI is interactive (see App.isInStartupGrace).
         if (window.electronAPI) {
-            setTimeout(() => this.checkBackup(), 120000);
+            setTimeout(() => this.checkBackup(), 15000);
         }
 
         if (typeof BookKeeperSync !== 'undefined') {
@@ -234,9 +234,16 @@ const SyncManager = {
     async checkBackup() {
         try {
             const result = await window.electronAPI.createBackup();
-            if (result.success) {
+            if (result && result.success) {
                 console.debug('Daily backup created at:', result.path);
-                this.logSyncEvent('success', 'Daily backup created successfully');
+                const skipped = (result.skipped || []).length;
+                this.logSyncEvent(skipped ? 'warning' : 'success',
+                    skipped ? `Daily backup created, ${skipped} file(s) skipped` : 'Daily backup created successfully');
+            } else {
+                const msg = (result && result.error) || 'unknown error';
+                console.error('Daily backup failed:', msg);
+                this.logSyncEvent('error', 'Daily backup failed: ' + msg);
+                this.updateStatus('conflict', 'Daily backup failed');
             }
         } catch (error) {
             console.error('Backup failed:', error);
