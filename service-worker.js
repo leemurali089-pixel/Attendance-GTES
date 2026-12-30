@@ -1,4 +1,4 @@
-const CACHE_NAME = 'primelogic-v29';
+const CACHE_NAME = 'primelogic-v30';
 const ASSETS = [
     'index.html',
     'manifest.json',

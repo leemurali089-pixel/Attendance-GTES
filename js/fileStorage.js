@@ -41,8 +41,36 @@ const FileStorage = {
         const DM = window.DataManager;
         if (!DM || !DM.KEYS) return;
         const { exists, val } = payload || {};
+        const isInvoices = key === 'invoices' || (DM.KEYS && key === DM.KEYS.INVOICES);
+        const localRows = Array.isArray(DM._cache[key]) ? DM._cache[key] : [];
+        // Guard: a remote snapshot must never wipe local plain / non-Book-Keeper
+        // bills (e.g. a BK-only cloud array). Union-merge them back in; plain
+        // count after applying is never below the local plain count.
+        const preserveLocalPlain = (remoteRows) => {
+            if (!isInvoices || !localRows.length
+                || typeof DM.preservePlainNonBkInvoices !== 'function') return remoteRows;
+            const merged = DM.preservePlainNonBkInvoices(
+                Array.isArray(remoteRows) ? remoteRows : [], localRows);
+            if (typeof DM._plainBillCount === 'function'
+                && DM._plainBillCount(merged) > DM._plainBillCount(remoteRows)) {
+                console.warn(`[FileStorage] Guard preserved local plain bills missing from remote ${key} snapshot `
+                    + `(remote plain ${DM._plainBillCount(remoteRows)}, local plain ${DM._plainBillCount(localRows)}).`);
+            }
+            return merged;
+        };
         try {
             if (!exists) {
+                const preserved = preserveLocalPlain([]);
+                if (isInvoices && preserved.length) {
+                    DM._cache[key] = preserved;
+                    DM._trustedCacheKeys.add(key);
+                    DM._emitDataChangedEvent(key, 'firebase-listener');
+                    this._mirrorRemoteToDisk(key, preserved);
+                    if (typeof DM._mirrorToLocalOrIDB === 'function') {
+                        void DM._mirrorToLocalOrIDB(key, preserved).catch(() => {});
+                    }
+                    return;
+                }
                 DM.invalidateDataCache(key);
                 const arrKeys = typeof DM._keysStoredAsArrays === 'function' ? DM._keysStoredAsArrays() : null;
                 let emptyMirror = null;
@@ -61,9 +89,10 @@ const FileStorage = {
                 }
                 return;
             }
-            const toStore = typeof DM.coerceRealtimeSnapshotValue === 'function'
+            const remoteRows = typeof DM.coerceRealtimeSnapshotValue === 'function'
                 ? DM.coerceRealtimeSnapshotValue(key, val)
                 : val;
+            const toStore = preserveLocalPlain(remoteRows);
             DM._cache[key] = toStore;
             if (DM.KEYS && key === DM.KEYS.CHALLANS) {
                 DM._cache['challans'] = toStore;
@@ -169,7 +198,13 @@ const FileStorage = {
         if (preserveKeys.has(key) && Array.isArray(data) && opts.allowShrink !== true) {
             const queued = this._pendingCloudSets.get(key);
             const DM = window.DataManager;
-            if (queued && Array.isArray(queued.data) && queued.data.length > data.length
+            if (queued && Array.isArray(queued.data) && DM
+                && opts.allowBkPrune === true && key === 'invoices'
+                && typeof DM.preservePlainNonBkInvoices === 'function') {
+                // BK prune may shrink BK rows, never plain / non-BK bills
+                // still queued from an earlier save.
+                data = DM.preservePlainNonBkInvoices(data, queued.data);
+            } else if (queued && Array.isArray(queued.data) && queued.data.length > data.length
                 && DM && typeof DM._mergeRecordArraysById === 'function') {
                 console.warn(`[FileStorage] Guard merged queued ${key} (${queued.data.length}) into smaller save (${data.length}) so no records are lost.`);
                 data = DM._mergeRecordArraysById(queued.data, data, key);
@@ -362,7 +397,8 @@ const FileStorage = {
             const priority = this._priorityCloudSyncKeys().has(key);
             this._scheduleCloudSet(key, data, {
                 debounceMs: priority ? 380 : (isDeferred ? 400 : 280),
-                allowShrink: opts.allowShrink === true
+                allowShrink: opts.allowShrink === true,
+                allowBkPrune: opts.allowBkPrune === true
             });
             return true;
         }
@@ -513,3 +549,7 @@ const FileStorage = {
         }
     }
 };
+if (typeof window !== 'undefined') window.FileStorage = FileStorage;
+if (typeof module !== 'undefined' && typeof module.exports !== 'undefined') {
+    module.exports = FileStorage;
+}
