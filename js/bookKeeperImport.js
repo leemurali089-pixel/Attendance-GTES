@@ -3045,8 +3045,41 @@ const BookKeeperImport = {
             }
         }
 
-        // skipPreSaveMerge: union-merge with cloud would re-add rows missing in backup (delete must win).
-        await DataManager.saveData('invoices', existingInvoices, { skipPreSaveMerge: true, allowShrink: true }); // explicit Book Keeper import replace
+        // Guard: Book Keeper holds GST bills only, so an import save must never
+        // overwrite plain / non-BK bills that exist in cloud but not in this
+        // device's cache. Fresh-read cloud, union-preserve plain / non-BK rows
+        // (BK rows deleted in the backup still prune), and block the save if
+        // the plain count would drop. No skipPreSaveMerge / allowShrink bypass.
+        let invoicesToSave = existingInvoices;
+        let freshCloudInvoices = null;
+        try {
+            if (typeof FileStorage !== 'undefined' && FileStorage
+                && typeof FileStorage.loadData === 'function') {
+                freshCloudInvoices = await FileStorage.loadData('invoices', { cloudTimeoutMs: 8000 });
+            }
+        } catch (e) {
+            console.warn('[Import] Fresh cloud read before invoice save failed:', e && e.message);
+        }
+        if (Array.isArray(freshCloudInvoices) && freshCloudInvoices.length
+            && typeof DataManager.preservePlainNonBkInvoices === 'function') {
+            invoicesToSave = DataManager.preservePlainNonBkInvoices(existingInvoices, freshCloudInvoices);
+            const cloudPlain = DataManager._plainBillCount(freshCloudInvoices);
+            if (DataManager._plainBillCount(invoicesToSave) < cloudPlain) {
+                const msg = 'Book Keeper import stopped: plain (non-GST) bill count would drop versus cloud. Reload the app and import again.';
+                console.warn(`[Import] ${msg}`);
+                if (typeof App !== 'undefined' && App.showNotification) App.showNotification(msg, 'error');
+                throw new Error(msg);
+            }
+            const keptPlain = DataManager._plainBillCount(invoicesToSave)
+                - DataManager._plainBillCount(existingInvoices);
+            if (keptPlain > 0) {
+                console.log(`[Import] Guard preserved ${keptPlain} plain bill(s) from cloud not in local cache.`);
+            }
+        }
+        const savedOk = await DataManager.saveData('invoices', invoicesToSave, { allowBkPrune: true });
+        if (!savedOk) {
+            throw new Error('Book Keeper import invoice save was blocked by the plain-bill guard. Reload the app and import again.');
+        }
         return { imported, updated, total: salesVouchers.length };
     },
 

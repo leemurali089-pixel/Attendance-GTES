@@ -265,6 +265,47 @@ const DataManager = {
         return (Array.isArray(arr) ? arr : []).filter((r) => this._invoiceBillClass(r) === 'plain').length;
     },
 
+    /** Book Keeper invoice row (source / bookkeeperId / BK-INV id). */
+    _isBkInvoiceRow(row) {
+        if (!row || typeof row !== 'object') return false;
+        if (this.isBookkeeperFinancialRow(row, 'invoices')) return true;
+        return /^BK-/i.test(String(row.id || '').trim());
+    },
+
+    /** Plain (non-GST) or non-Book-Keeper invoice: must survive BK-only writes. */
+    _isPlainOrNonBkInvoice(row) {
+        if (!row || typeof row !== 'object') return false;
+        return this._invoiceBillClass(row) === 'plain' || !this._isBkInvoiceRow(row);
+    },
+
+    _nonBkInvoiceCount(arr) {
+        return (Array.isArray(arr) ? arr : []).filter((r) => r && typeof r === 'object' && !this._isBkInvoiceRow(r)).length;
+    },
+
+    /**
+     * Union-merge `primary` with every plain / non-Book-Keeper row from
+     * `preserveFrom` that primary is missing. Book Keeper rows come only from
+     * primary, so a BK row deleted in the backup still prunes, while plain
+     * bills (which Book Keeper never holds) can never be wiped by a BK-only
+     * array. Plain count of the result is never below either input.
+     */
+    preservePlainNonBkInvoices(primary, preserveFrom) {
+        const base = Array.isArray(primary) ? primary : [];
+        const ref = Array.isArray(preserveFrom) ? preserveFrom : [];
+        const keep = ref.filter((r) => this._isPlainOrNonBkInvoice(r));
+        if (!keep.length) return base;
+        let merged = this._mergeRecordArraysById(keep, base, 'invoices');
+        // Guard: never drop plain count versus either side.
+        const plainFloor = Math.max(this._plainBillCount(base), this._plainBillCount(ref));
+        if (this._plainBillCount(merged) < plainFloor) {
+            const seen = new Set(merged.map((r) => this._financialRecordMergeKey(r, 'invoices') || `id:${r && r.id}`));
+            const missing = [...base, ...ref].filter((r) => this._invoiceBillClass(r) === 'plain'
+                && !seen.has(this._financialRecordMergeKey(r, 'invoices') || `id:${r && r.id}`));
+            merged = [...merged, ...missing];
+        }
+        return merged;
+    },
+
     /**
      * Guard: a save must never reduce bill / payment-entry / customer count
      * versus the fresh cloud copy, unless the user explicitly deleted in the
@@ -276,6 +317,15 @@ const DataManager = {
             return { ok: true };
         }
         if (!Array.isArray(cloudExisting) || !Array.isArray(payload)) return { ok: true };
+        if (options.allowBkPrune === true && storageKey === 'invoices') {
+            // Book Keeper import may prune BK rows deleted in the backup, but
+            // plain / non-BK bills must never drop versus cloud.
+            if (this._plainBillCount(payload) < this._plainBillCount(cloudExisting)
+                || this._nonBkInvoiceCount(payload) < this._nonBkInvoiceCount(cloudExisting)) {
+                return { ok: false, reason: 'Refusing to save invoices: plain (non-GST) bill count would drop versus cloud. Reload the app and try again.' };
+            }
+            return { ok: true };
+        }
         if (payload.length < cloudExisting.length) {
             return { ok: false, reason: `Refusing to save ${storageKey}: ${payload.length} record(s) would overwrite ${cloudExisting.length} in cloud. Old bills/payments/customers must not be lost. Reload the app and try again.` };
         }
@@ -288,6 +338,9 @@ const DataManager = {
     _guardProtectedDatasetSave(storageKey, payload, options = {}) {
         if (!this.isProtectedStorageKey(storageKey)) return { ok: true };
         if (options.allowProtectedWipe === true || options.bkResetSweep === true) return { ok: true };
+        // allowBkPrune payload is pre-merge; plain / non-BK rows are unioned
+        // back from fresh cloud in saveData and plain-guarded there.
+        if (options.allowBkPrune === true && storageKey === 'invoices') return { ok: true };
 
         let prev = this._cache[storageKey];
         if (!Array.isArray(prev)) {
@@ -1256,6 +1309,9 @@ const DataManager = {
         let payload = data;
         const allowShrink = options.allowShrink === true
             || options.allowProtectedWipe === true || options.bkResetSweep === true;
+        // Book Keeper import: BK rows deleted in the backup may prune, but
+        // plain / non-BK bills are union-preserved from fresh cloud (below).
+        const allowBkPrune = options.allowBkPrune === true && storageKey === 'invoices' && !allowShrink;
         if (this.PRESERVE_ALL_KEYS.has(storageKey) && Array.isArray(data) && !allowShrink) {
             // Bills, payment entries and customer details must NEVER be lost:
             // always fresh-read cloud and union-merge before the whole-array
@@ -1270,7 +1326,13 @@ const DataManager = {
             const baseline = (Array.isArray(cloudExisting) && cloudExisting.length > 0)
                 ? cloudExisting
                 : (mergeBaseline && mergeBaseline.length > 0 ? mergeBaseline : null);
-            if (baseline) payload = this._mergeRecordArraysById(baseline, data, storageKey);
+            if (baseline && allowBkPrune) {
+                // Preserve plain / non-BK from fresh cloud; BK rows only from
+                // the import, so BK deletions in the backup still prune.
+                payload = this.preservePlainNonBkInvoices(data, baseline);
+            } else if (baseline) {
+                payload = this._mergeRecordArraysById(baseline, data, storageKey);
+            }
             const preserveGuard = this._guardPreserveAllSave(storageKey, payload, cloudExisting, options);
             if (!preserveGuard.ok) {
                 console.warn(`[DataManager] Preserve-all save blocked for '${storageKey}':`, preserveGuard.reason);
@@ -1308,7 +1370,7 @@ const DataManager = {
             if (!canProceed) return false;
         }
 
-        const ok = await FileStorage.saveData(storageKey, payload, { allowShrink });
+        const ok = await FileStorage.saveData(storageKey, payload, { allowShrink, allowBkPrune });
         const emitKey = storageKey === this.KEYS.CHALLANS ? 'challans' : storageKey;
         this._emitDataChangedEvent(emitKey, 'saveData');
         await this._yieldAfterSaveBurstIfNeeded();
