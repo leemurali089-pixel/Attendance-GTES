@@ -6,6 +6,7 @@ const fs = require('fs').promises;
 const fssync = require('fs');
 const crypto = require('crypto');
 const gmailIpc = require('./gmail/gmailIpc');
+const { collectBackupData, writeBackupAtomic } = require('./backupUtils');
 
 // Reduce Chromium cache/quota issues on OneDrive paths by pinning cache
 // inside Electron userData. Must be called before app.whenReady.
@@ -623,7 +624,7 @@ ipcMain.handle('read-file-buffer', async (event, filePath) => {
 });
 
 // Automatic backup (to default Backups folder)
-ipcMain.handle('create-backup', async () => {
+async function runDailyBackup() {
     try {
         const date = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
         // Use the globally synchronized base path
@@ -637,30 +638,32 @@ ipcMain.handle('create-backup', async () => {
         const backupFileName = `backup_full_${timestamp}.json`;
         const backupFilePath = path.join(backupFolder, backupFileName);
 
-        // Read all data files
-        const files = await fs.readdir(DATA_FOLDER);
-        const fullBackup = {};
-        let fileCount = 0;
-
-        for (const file of files) {
-            if (file.endsWith('.json')) {
-                const sourcePath = path.join(DATA_FOLDER, file);
-                const data = await fs.readFile(sourcePath, 'utf8');
-                const key = path.parse(file).name; // e.g., 'gtes_users'
-                fullBackup[key] = JSON.parse(data);
-                fileCount++;
-            }
+        // Per-file skip+log: one bad/conflict file must not abort the backup.
+        const { fullBackup, fileCount, skipped } = await collectBackupData(DATA_FOLDER, fs, console.warn);
+        if (fileCount === 0) {
+            return { success: false, error: 'No readable data files found for backup', skipped };
         }
-
-        // Save single file - Remove pretty-printing (null, 2) which is extremely slow on 5MB+ objects
-        await fs.writeFile(backupFilePath, JSON.stringify(fullBackup), 'utf8');
-
-        console.log(`Automatic backup created: ${fileCount} data sets to ${backupFilePath}`);
-        return { success: true, path: backupFilePath, fileCount };
+        await writeBackupAtomic(fs, backupFilePath, JSON.stringify(fullBackup));
+        console.log(`Automatic backup created: ${fileCount} data sets (${skipped.length} skipped) to ${backupFilePath}`);
+        return { success: true, path: backupFilePath, fileCount, skipped };
     } catch (error) {
         console.error('Automatic backup error:', error);
         return { success: false, error: error.message };
     }
+}
+ipcMain.handle('create-backup', async () => runDailyBackup());
+
+// Best-effort backup on quit so a short session still leaves a backup.
+// Guarded: runs once, max ~10s, never blocks quit on failure.
+let _quitBackupDone = false;
+app.on('before-quit', (event) => {
+    if (_quitBackupDone) return;
+    _quitBackupDone = true;
+    event.preventDefault();
+    Promise.race([
+        runDailyBackup(),
+        new Promise((resolve) => setTimeout(resolve, 10000))
+    ]).catch(() => {}).finally(() => app.quit());
 });
 
 // Manual backup with folder selection (Single File)
@@ -682,27 +685,13 @@ ipcMain.handle('create-manual-backup', async () => {
         const backupFileName = `backup_full_${timestamp}.json`;
         const backupFilePath = path.join(selectedFolder, backupFileName);
 
-        // Read all data files
-        const files = await fs.readdir(DATA_FOLDER);
-        const fullBackup = {};
-        let fileCount = 0;
-
-        for (const file of files) {
-            if (file.endsWith('.json')) {
-                const sourcePath = path.join(DATA_FOLDER, file);
-                const data = await fs.readFile(sourcePath, 'utf8');
-                // Store with filename as key (without extension)
-                const key = path.parse(file).name;
-                fullBackup[key] = JSON.parse(data);
-                fileCount++;
-            }
+        const { fullBackup, fileCount, skipped } = await collectBackupData(DATA_FOLDER, fs, console.warn);
+        if (fileCount === 0) {
+            return { success: false, error: 'No readable data files found for backup', skipped };
         }
-
-        // Save single file (compact JSON — manual backup can be very large)
-        await fs.writeFile(backupFilePath, JSON.stringify(fullBackup), 'utf8');
-
-        console.log(`Manual backup created: ${fileCount} data sets to ${backupFilePath}`);
-        return { success: true, path: backupFilePath, fileCount, type: 'single-file' };
+        await writeBackupAtomic(fs, backupFilePath, JSON.stringify(fullBackup));
+        console.log(`Manual backup created: ${fileCount} data sets (${skipped.length} skipped) to ${backupFilePath}`);
+        return { success: true, path: backupFilePath, fileCount, skipped, type: 'single-file' };
     } catch (error) {
         console.error('Manual backup error:', error);
         return { success: false, error: error.message };
