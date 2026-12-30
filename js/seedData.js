@@ -198,7 +198,7 @@ const SeedData = {
                 existing = DataManager.coerceJsonArray(existing) || [];
             }
             const kept = (Array.isArray(existing) ? existing : []).filter(keepAppRow);
-            await DataManager.saveData(key, [...kept, ...seedRows], { skipPreSaveMerge: true });
+            await DataManager.saveData(key, [...kept, ...seedRows], { skipPreSaveMerge: true, allowShrink: true } // explicit demo seed);
         };
 
         await mergeSeed('inventory', inventoryData);

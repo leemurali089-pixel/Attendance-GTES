@@ -116,6 +116,55 @@ const DataManager = {
         return s.replace(/[^A-Z0-9]/g, '');
     },
 
+    /** Plain (non-GST) vs GST class so same-number bills never collapse in merge. */
+    _invoiceBillClass(item) {
+        if (!item || typeof item !== 'object') return 'gst';
+        const bt = String(item.billType || '').toLowerCase();
+        if (bt === 'plain') return 'plain';
+        if (bt === 'gst') return 'gst';
+        const t = String(item.type || '').toLowerCase();
+        if (t.includes('non-gst') || t === 'without-bill' || t.endsWith('-plain')) return 'plain';
+        if (/INV-NB-/i.test(String(item.invoiceNo || item.id || ''))) return 'plain';
+        if (item.hasGst === false) return 'plain';
+        return 'gst';
+    },
+
+    _isEmptyMergeValue(v) {
+        return v === undefined || v === null || v === ''
+            || (Array.isArray(v) && v.length === 0)
+            || (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0);
+    },
+
+    /**
+     * Field-level union of two copies of one record. Newer copy wins per field,
+     * but an empty newer field NEVER blanks out an existing value (old customer
+     * details / entries must not be lost). Payment/allocation arrays are unioned.
+     */
+    _mergeRecordFields(prev, item) {
+        const pt = Date.parse(prev.updatedAt || prev.createdAt || 0) || 0;
+        const nt = Date.parse(item.updatedAt || item.createdAt || 0) || 0;
+        const newer = nt >= pt ? item : prev;
+        const older = nt >= pt ? prev : item;
+        const out = { ...older, ...newer };
+        Object.keys(older).forEach((k) => {
+            if (this._isEmptyMergeValue(newer[k]) && !this._isEmptyMergeValue(older[k])) out[k] = older[k];
+        });
+        ['payments', 'paymentEntries', 'allocations', 'linkedInvoices'].forEach((k) => {
+            const a = Array.isArray(older[k]) ? older[k] : [];
+            const b = Array.isArray(newer[k]) ? newer[k] : [];
+            if (!a.length || !b.length) return;
+            const seen = new Set(); const union = [];
+            [...a, ...b].forEach((entry) => {
+                const key = entry && typeof entry === 'object'
+                    ? String(entry.id || entry.paymentId || JSON.stringify(entry))
+                    : String(entry);
+                if (!seen.has(key)) { seen.add(key); union.push(entry); }
+            });
+            out[k] = union;
+        });
+        return out;
+    },
+
     /**
      * Stable merge key for invoices/vouchers/customers (used by union-merge and post-load dedupe).
      */
@@ -135,8 +184,9 @@ const DataManager = {
                 const party = this._normalizeKeyToken(
                     item.customerId || item.partyId || item.customerName || item.vendor || ''
                 );
-                if (party) return `inv:${party}|${noKey}`;
-                return `invno:${noKey}`;
+                const cls = this._invoiceBillClass(item);
+                if (party) return `inv:${cls}|${party}|${noKey}`;
+                return `invno:${cls}|${noKey}`;
             }
         }
         if (storageKey === 'gtes_users') {
@@ -177,11 +227,11 @@ const DataManager = {
                 map.set(idKey, item);
                 return;
             }
-            const pt = Date.parse(prev.updatedAt || prev.createdAt || 0) || 0;
-            const nt = Date.parse(item.updatedAt || item.createdAt || 0) || 0;
-            map.set(idKey, nt >= pt ? item : prev);
+            map.set(idKey, this._mergeRecordFields(prev, item));
         });
-        return Array.from(map.values());
+        // Records without a merge key are kept, never dropped.
+        const unkeyed = arr.filter((item) => !this._financialRecordMergeKey(item, storageKey));
+        return [...Array.from(map.values()), ...unkeyed];
     },
 
     /** Book Keeper import row (BK id / bookkeeper source). */
@@ -208,6 +258,33 @@ const DataManager = {
      * Block accidental wipe of attendance / invoices / vouchers (e.g. bad restore, empty sync).
      * @returns {{ ok: boolean, reason?: string }}
      */
+    /** Keys where no record may ever be lost by a stale-device save. */
+    PRESERVE_ALL_KEYS: new Set(['invoices', 'vouchers', 'customers']),
+
+    _plainBillCount(arr) {
+        return (Array.isArray(arr) ? arr : []).filter((r) => this._invoiceBillClass(r) === 'plain').length;
+    },
+
+    /**
+     * Guard: a save must never reduce bill / payment-entry / customer count
+     * versus the fresh cloud copy, unless the user explicitly deleted in the
+     * UI (allowShrink) or an admin restore/reset path flagged it.
+     */
+    _guardPreserveAllSave(storageKey, payload, cloudExisting, options = {}) {
+        if (!this.PRESERVE_ALL_KEYS.has(storageKey)) return { ok: true };
+        if (options.allowShrink === true || options.allowProtectedWipe === true || options.bkResetSweep === true) {
+            return { ok: true };
+        }
+        if (!Array.isArray(cloudExisting) || !Array.isArray(payload)) return { ok: true };
+        if (payload.length < cloudExisting.length) {
+            return { ok: false, reason: `Refusing to save ${storageKey}: ${payload.length} record(s) would overwrite ${cloudExisting.length} in cloud. Old bills/payments/customers must not be lost. Reload the app and try again.` };
+        }
+        if (storageKey === 'invoices' && this._plainBillCount(payload) < this._plainBillCount(cloudExisting)) {
+            return { ok: false, reason: 'Refusing to save invoices: plain (non-GST) bill count would drop versus cloud. Reload the app and try again.' };
+        }
+        return { ok: true };
+    },
+
     _guardProtectedDatasetSave(storageKey, payload, options = {}) {
         if (!this.isProtectedStorageKey(storageKey)) return { ok: true };
         if (options.allowProtectedWipe === true || options.bkResetSweep === true) return { ok: true };
@@ -445,21 +522,26 @@ const DataManager = {
         const b = Array.isArray(cloudArr) ? cloudArr : [];
         const map = new Map();
         const mergeKey = (item) => this._financialRecordMergeKey(item, storageKey);
+        const unkeyed = [];
+        const byId = new Map();
         const take = (item) => {
             const idKey = mergeKey(item);
-            if (!idKey) return;
-            const prev = map.get(idKey);
-            if (!prev) {
+            if (!idKey) { unkeyed.push(item); return; }
+            // Same stable id = same record even if merge key changed
+            // (e.g. customer gained/lost GSTIN field) — merge, don't duplicate.
+            const rawId = item && item.id != null && item.id !== '' ? String(item.id) : null;
+            const prevKey = map.has(idKey) ? idKey : (rawId && byId.has(rawId) ? byId.get(rawId) : null);
+            if (!prevKey) {
                 map.set(idKey, item);
+                if (rawId) byId.set(rawId, idKey);
                 return;
             }
-            const pt = Date.parse(prev.updatedAt || prev.createdAt || 0) || 0;
-            const nt = Date.parse(item.updatedAt || item.createdAt || 0) || 0;
-            map.set(idKey, nt >= pt ? item : prev);
+            map.set(prevKey, this._mergeRecordFields(map.get(prevKey), item));
+            if (rawId) byId.set(rawId, prevKey);
         };
         a.forEach(take);
         b.forEach(take);
-        return Array.from(map.values());
+        return [...Array.from(map.values()), ...unkeyed];
     },
 
     // Default Settings
@@ -1172,7 +1254,32 @@ const DataManager = {
         }
 
         let payload = data;
-        if (!skipPreSaveMerge && mergeBaseline && Array.isArray(mergeBaseline) && mergeBaseline.length > 0) {
+        const allowShrink = options.allowShrink === true
+            || options.allowProtectedWipe === true || options.bkResetSweep === true;
+        if (this.PRESERVE_ALL_KEYS.has(storageKey) && Array.isArray(data) && !allowShrink) {
+            // Bills, payment entries and customer details must NEVER be lost:
+            // always fresh-read cloud and union-merge before the whole-array
+            // write, even if the caller asked to skip merge (stale tab/device
+            // must not overwrite newer records from other users).
+            let cloudExisting = null;
+            try {
+                cloudExisting = await FileStorage.loadData(storageKey, { cloudTimeoutMs: 8000 });
+            } catch (e) {
+                console.warn(`[DataManager] Fresh cloud read before save failed for '${storageKey}':`, e);
+            }
+            const baseline = (Array.isArray(cloudExisting) && cloudExisting.length > 0)
+                ? cloudExisting
+                : (mergeBaseline && mergeBaseline.length > 0 ? mergeBaseline : null);
+            if (baseline) payload = this._mergeRecordArraysById(baseline, data, storageKey);
+            const preserveGuard = this._guardPreserveAllSave(storageKey, payload, cloudExisting, options);
+            if (!preserveGuard.ok) {
+                console.warn(`[DataManager] Preserve-all save blocked for '${storageKey}':`, preserveGuard.reason);
+                if (typeof App !== 'undefined' && App.showNotification) {
+                    App.showNotification(preserveGuard.reason, 'error');
+                }
+                return false;
+            }
+        } else if (!skipPreSaveMerge && mergeBaseline && Array.isArray(mergeBaseline) && mergeBaseline.length > 0) {
             payload = this._mergeRecordArraysById(mergeBaseline, data, storageKey);
         } else if (!skipPreSaveMerge && this.MERGE_ON_LOAD_KEYS.has(storageKey) && Array.isArray(data)) {
             try {
@@ -1201,7 +1308,7 @@ const DataManager = {
             if (!canProceed) return false;
         }
 
-        const ok = await FileStorage.saveData(storageKey, payload);
+        const ok = await FileStorage.saveData(storageKey, payload, { allowShrink });
         const emitKey = storageKey === this.KEYS.CHALLANS ? 'challans' : storageKey;
         this._emitDataChangedEvent(emitKey, 'saveData');
         await this._yieldAfterSaveBurstIfNeeded();

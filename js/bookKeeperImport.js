@@ -2717,7 +2717,7 @@ const BookKeeperImport = {
         }
 
         // skipPreSaveMerge: union-merge with cloud would re-add rows missing in backup (delete must win).
-        await DataManager.saveData('invoices', existingInvoices, { skipPreSaveMerge: true });
+        await DataManager.saveData('invoices', existingInvoices, { skipPreSaveMerge: true, allowShrink: true }); // explicit Book Keeper import replace
         return { imported, updated, total: salesVouchers.length };
     },
 
@@ -3722,7 +3722,7 @@ const BookKeeperImport = {
         const reloadAfter = options.reloadAfter !== false;
         const notifySuccess = options.notifySuccess !== false;
         App.showNotification('Sweeping all BookKeeper Service & Inventory Data...', 'info');
-        const noMerge = { skipPreSaveMerge: true };
+        const noMerge = { skipPreSaveMerge: true, allowShrink: true }; // explicit admin Book Keeper clear sweep
         // Electron: many saves in a row; SyncManager can return false (cooldown / conflict) and skip
         // writing local files — data comes back on reload. Allow all writes during this admin sweep.
         let _bkPrevSuppress = false;
@@ -4503,7 +4503,7 @@ const BookKeeperImport = {
             const allCust = CustomerManager.getAllCustomers();
             const keptCust = allCust.filter(c => c.source !== 'bookkeeper');
             cleared += (allCust.length - keptCust.length);
-            await DataManager.saveData('customers', keptCust);
+            await DataManager.saveData('customers', keptCust, { allowShrink: true }); // explicit admin Book Keeper clear sweep
         } catch (e) {}
 
         console.log(`[BK] Cleared ${cleared} BookKeeper records. Ready for fresh import.`);
@@ -4741,8 +4741,8 @@ const BookKeeperImport = {
         }
 
         if (modified > 0) {
-            await DataManager.saveData('invoices', invoices, { skipPreSaveMerge: true });
-            await DataManager.saveData('vouchers', vouchers, { skipPreSaveMerge: true });
+            await DataManager.saveData('invoices', invoices, { skipPreSaveMerge: true, allowShrink: true }); // explicit Book Keeper cleanup
+            await DataManager.saveData('vouchers', vouchers, { skipPreSaveMerge: true, allowShrink: true }); // explicit Book Keeper cleanup
             await DataManager.saveData(DataManager.KEYS.EXPENSES, expenses, { skipPreSaveMerge: true });
             console.log(`Cleaned up ${modified} records (Invoices, Vouchers & Expenses).`);
             if (typeof InvoiceManager !== 'undefined') {

@@ -306,6 +306,6 @@ const CustomerManager = {
         const customers = DataManager.getData('customers') || [];
         const filtered = customers.filter(c => c.id !== customerId);
         // Pre-save merge re-unions the cloud list with local rows and would resurrect deleted parties.
-        await DataManager.saveData('customers', filtered, { skipPreSaveMerge: true });
+        await DataManager.saveData('customers', filtered, { skipPreSaveMerge: true, allowShrink: true }); // explicit user delete
     }
 };

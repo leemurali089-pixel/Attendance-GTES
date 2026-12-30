@@ -279,7 +279,7 @@ const VoucherManager = {
         this.recordUsedSerial(data.type, uniqueId, voucherMode);
 
         vouchers.push(voucher);
-        await DataManager.saveData('vouchers', vouchers, { skipPreSaveMerge: true });
+        await DataManager.saveData('vouchers', vouchers); // fresh cloud union-merge: payment entries must not be lost
 
         // Update linked document statuses in the background — can scan many invoices and block the UI if awaited
         const allocIds = (data.allocations || []).flatMap(a => [a.id, a.no, a.billNo, a.invoiceNo].filter(Boolean));
@@ -534,7 +534,7 @@ const VoucherManager = {
         // Remove the voucher
         vouchers.splice(index, 1);
         // Deletion must not be union-merged with cloud, otherwise deleted row can reappear.
-        await DataManager.saveData('vouchers', vouchers, { skipPreSaveMerge: true });
+        await DataManager.saveData('vouchers', vouchers, { skipPreSaveMerge: true, allowShrink: true }); // explicit user delete (recycle bin)
 
         // Revert linked invoice/bill statuses
         await this.revertLinkedInvoices(linkedInvoices, voucher, vouchers);

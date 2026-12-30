@@ -162,6 +162,19 @@ const FileStorage = {
     },
 
     _scheduleCloudSet(key, data, opts = {}) {
+        // Guard: a debounced whole-array write must never drop bills, payment
+        // entries or customers queued by an earlier save. Union-merge instead,
+        // unless an explicit user delete / admin replace flagged allowShrink.
+        const preserveKeys = new Set(['invoices', 'vouchers', 'customers']);
+        if (preserveKeys.has(key) && Array.isArray(data) && opts.allowShrink !== true) {
+            const queued = this._pendingCloudSets.get(key);
+            const DM = window.DataManager;
+            if (queued && Array.isArray(queued.data) && queued.data.length > data.length
+                && DM && typeof DM._mergeRecordArraysById === 'function') {
+                console.warn(`[FileStorage] Guard merged queued ${key} (${queued.data.length}) into smaller save (${data.length}) so no records are lost.`);
+                data = DM._mergeRecordArraysById(queued.data, data, key);
+            }
+        }
         const priority = this._priorityCloudSyncKeys().has(key);
         const debounceMs = Number(opts.debounceMs ?? (priority ? 380 : 500));
         const prev = this._pendingCloudSets.get(key);
@@ -314,7 +327,7 @@ const FileStorage = {
         console.log('[FileStorage] Realtime listeners attached for:', watchKeys.join(', '));
     },
 
-    async saveData(key, data) {
+    async saveData(key, data, opts = {}) {
         let localSuccess = false;
         // Handle Electron first (Local Persistence)
         if (window.electronAPI) {
@@ -348,7 +361,8 @@ const FileStorage = {
             const isDeferred = deferSet.has(key);
             const priority = this._priorityCloudSyncKeys().has(key);
             this._scheduleCloudSet(key, data, {
-                debounceMs: priority ? 380 : (isDeferred ? 400 : 280)
+                debounceMs: priority ? 380 : (isDeferred ? 400 : 280),
+                allowShrink: opts.allowShrink === true
             });
             return true;
         }
