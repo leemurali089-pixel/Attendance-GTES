@@ -6,7 +6,7 @@
 
 const BookKeeperImport = {
     /** Bump with index.html ?v= when changing import/display logic (helps verify Electron loaded this file). */
-    BUILD_VERSION: '3.9',
+    BUILD_VERSION: '3.10',
 
     /**
      * Receipt vouchers from Book Keeper do not carry hasGst. Derive it from linked / allocated
@@ -88,6 +88,13 @@ const BookKeeperImport = {
     },
     db: null,
     importStats: {},
+    // Batch-import caches, reset whenever a backup database is opened/closed.
+    _tablesCache: null,
+    _columnsCache: null,
+    _tableRowsCache: null,
+    _columnIndexCache: null,
+    _hsnByNameCache: null,
+    _voucherRowByVidCache: null,
 
     /**
      * Initialize SQL.js library
@@ -143,6 +150,7 @@ const BookKeeperImport = {
             // NOTE: We are initializing SQL.js with a byte array copy of the file.
             // This is an in-memory database and DOES NOT modify the original file on disk.
             this.db = new SQL.Database(uint8Array);
+            this._resetImportCaches();
 
             console.log('BookKeeper database opened successfully (In-Memory mode, safely read-only)');
             return true;
@@ -170,6 +178,185 @@ const BookKeeperImport = {
         });
     },
 
+    /** Clear schema/row caches; called when a (new) backup database is opened. */
+    _resetImportCaches() {
+        this._tablesCache = null;
+        this._columnsCache = new Map();
+        this._tableRowsCache = new Map();
+        this._columnIndexCache = new Map();
+        this._hsnByNameCache = null;
+        this._voucherRowByVidCache = null;
+    },
+
+    /**
+     * Chunked-processing yielder: call once per record inside a heavy loop.
+     * Yields to the UI after `chunkSize` records or `budgetMs` of work,
+     * whichever comes first, so progress can repaint and input stays live.
+     * Records are still processed strictly in order; only pauses are added.
+     */
+    _makeChunkYielder(chunkSize = 25, budgetMs = 12, yieldFn = null) {
+        let count = 0;
+        let lastYieldAt = Date.now();
+        const doYield = yieldFn || (() => this._yieldToUI());
+        return async () => {
+            count++;
+            const now = Date.now();
+            if (count >= chunkSize || now - lastYieldAt >= budgetMs) {
+                count = 0;
+                await doYield();
+                lastYieldAt = Date.now();
+            }
+        };
+    },
+
+    /** Process items sequentially in chunks, yielding between slices. Order and results are unchanged. */
+    async _processInChunks(items, fn, chunkSize = 25, budgetMs = 12, yieldFn = null) {
+        const chunkYield = this._makeChunkYielder(chunkSize, budgetMs, yieldFn);
+        const results = [];
+        for (let i = 0; i < items.length; i++) {
+            await chunkYield();
+            results.push(await fn(items[i], i));
+        }
+        return results;
+    },
+
+    /** SQLite CAST(value AS INTEGER) as a string key (leading integer prefix, else 0; NULL stays null). */
+    _castIntKey(value) {
+        if (value == null) return null;
+        const m = String(value).match(/^\s*[+-]?\d+/);
+        return m ? String(parseInt(m[0], 10)) : '0';
+    },
+
+    /**
+     * Group rows by a column value into a Map for O(1) batch lookups.
+     * Keys are exact string forms, matching the old `col = 'x' OR col = x`
+     * queries; entries keep original row order so results are identical.
+     */
+    _groupRowsByColumn(rows, column, options = {}) {
+        const index = new Map();
+        (rows || []).forEach((row, order) => {
+            if (!row) return;
+            let key;
+            if (options.castInt) {
+                key = this._castIntKey(row[column]);
+            } else {
+                if (row[column] == null) return;
+                key = String(row[column]);
+                if (options.caseInsensitive) key = key.toLowerCase();
+            }
+            if (key == null) return;
+            if (!index.has(key)) index.set(key, []);
+            index.get(key).push({ row, order });
+        });
+        return index;
+    },
+
+    /** Entries matching any variant value, de-duplicated, in original row order (like a SQL OR query). */
+    _lookupGroupedEntries(index, variants, options = {}) {
+        if (!index) return [];
+        const seen = new Set();
+        const hits = [];
+        for (const variant of variants || []) {
+            if (variant == null) continue;
+            let key = options.castInt ? this._castIntKey(variant) : String(variant);
+            if (key == null) continue;
+            if (options.caseInsensitive && !options.castInt) key = key.toLowerCase();
+            for (const entry of index.get(key) || []) {
+                if (seen.has(entry.order)) continue;
+                seen.add(entry.order);
+                hits.push(entry);
+            }
+        }
+        hits.sort((a, b) => a.order - b.order);
+        return hits;
+    },
+
+    /** Rows matching any variant value, de-duplicated, in original row order (like a SQL OR query). */
+    _lookupGroupedRows(index, variants, options = {}) {
+        return this._lookupGroupedEntries(index, variants, options).map((h) => h.row);
+    },
+
+    /** Load a whole table once per import (batch preload) instead of querying it per bill. */
+    _getTableRows(tableName) {
+        if (!this._tableRowsCache) this._resetImportCaches();
+        if (this._tableRowsCache.has(tableName)) return this._tableRowsCache.get(tableName);
+        const rows = this.getTables().includes(tableName)
+            ? this.query(`SELECT * FROM "${tableName}"`)
+            : [];
+        this._tableRowsCache.set(tableName, rows);
+        return rows;
+    },
+
+    /** Cached Map index of a table column; empty when the table/column does not exist. */
+    _getColumnIndex(tableName, column, options = {}) {
+        if (!this._columnIndexCache) this._resetImportCaches();
+        const cacheKey = `${tableName}|${column}|${options.caseInsensitive ? 'ci' : ''}|${options.castInt ? 'cast' : ''}`;
+        if (this._columnIndexCache.has(cacheKey)) return this._columnIndexCache.get(cacheKey);
+        const index = this.getColumns(tableName).includes(column)
+            ? this._groupRowsByColumn(this._getTableRows(tableName), column, options)
+            : new Map();
+        this._columnIndexCache.set(cacheKey, index);
+        return index;
+    },
+
+    /** Batch equivalent of `SELECT * FROM table WHERE column = 'a' OR column = 'b' ...`. */
+    _rowsByColumnValues(tableName, column, variants, options = {}) {
+        return this._lookupGroupedRows(this._getColumnIndex(tableName, column, options), variants, options);
+    },
+
+    /**
+     * Batch equivalent of `... WHERE colA = 'x' OR colB = 'x' LIMIT 1`:
+     * first matching row in original table order, or null. All listed
+     * columns must exist, matching the old query failing otherwise.
+     */
+    _firstRowByColumnValues(tableName, columns, variants, options = {}) {
+        const cols = this.getColumns(tableName);
+        if (!columns.every((c) => cols.includes(c))) return null;
+        const seen = new Set();
+        const hits = [];
+        for (const column of columns) {
+            const entries = this._lookupGroupedEntries(
+                this._getColumnIndex(tableName, column, options), variants, options);
+            for (const entry of entries) {
+                if (seen.has(entry.order)) continue;
+                seen.add(entry.order);
+                hits.push(entry);
+            }
+        }
+        if (hits.length === 0) return null;
+        hits.sort((a, b) => a.order - b.order);
+        return hits[0].row;
+    },
+
+    /** Preload tables one at a time, yielding to the UI between tables. */
+    async _preloadTablesChunked(tableNames, chunkYield) {
+        const tables = this.getTables();
+        for (const tableName of tableNames) {
+            if (tables.includes(tableName)) this._getTableRows(tableName);
+            if (chunkYield) await chunkYield();
+        }
+    },
+
+    /** Stable sort like SQLite ORDER BY column (NULLs first, then numbers, then text). */
+    _sortRowsLikeSqlite(rows, column) {
+        const rank = (v) => (v == null ? 0 : (typeof v === 'number' ? 1 : 2));
+        return rows
+            .map((row, i) => ({ row, i }))
+            .sort((a, b) => {
+                const av = a.row ? a.row[column] : null;
+                const bv = b.row ? b.row[column] : null;
+                const r = rank(av) - rank(bv);
+                if (r !== 0) return r;
+                if (av == null && bv == null) return a.i - b.i;
+                if (typeof av === 'number' && typeof bv === 'number') {
+                    return av !== bv ? av - bv : a.i - b.i;
+                }
+                const cmp = String(av) < String(bv) ? -1 : (String(av) > String(bv) ? 1 : 0);
+                return cmp !== 0 ? cmp : a.i - b.i;
+            })
+            .map((x) => x.row);
+    },
+
     /**
      * Get table names from database
      */
@@ -181,9 +368,10 @@ const BookKeeperImport = {
      */
     getTables() {
         if (!this.db) return [];
+        if (this._tablesCache) return this._tablesCache.slice();
         const result = this.db.exec("SELECT name FROM sqlite_master WHERE type='table'");
-        if (result.length === 0) return [];
-        return result[0].values.map(row => row[0]);
+        this._tablesCache = result.length === 0 ? [] : result[0].values.map(row => row[0]);
+        return this._tablesCache.slice();
     },
 
     /**
@@ -222,11 +410,14 @@ const BookKeeperImport = {
      */
     getColumns(tableName) {
         if (!this.db) return [];
+        if (!this._columnsCache) this._resetImportCaches();
+        if (this._columnsCache.has(tableName)) return this._columnsCache.get(tableName).slice();
         const res = this.db.exec(`PRAGMA table_info("${tableName}")`);
-        if (res.length > 0 && res[0].values) {
-            return res[0].values.map(v => v[1]); // Column name is at index 1
-        }
-        return [];
+        const cols = (res.length > 0 && res[0].values)
+            ? res[0].values.map(v => v[1]) // Column name is at index 1
+            : [];
+        this._columnsCache.set(tableName, cols);
+        return cols.slice();
     },
 
     /**
@@ -319,16 +510,44 @@ const BookKeeperImport = {
         return xa === ya;
     },
 
+    /** JS equivalent of buildDisplayVchNoBare (includeRefNo) / buildCompanyVchNoBare for one row. */
+    _vchNoFromRow(row, tableName, includeRefNo) {
+        if (!row) return '';
+        const cols = this.getColumns(tableName);
+        const trimOrNull = (val) => {
+            if (val == null) return null;
+            const t = String(val).trim();
+            return t === '' ? null : t;
+        };
+        const parts = [];
+        if (cols.includes('bill_no')) parts.push(trimOrNull(row.bill_no));
+        if (includeRefNo && cols.includes('ref_no')) parts.push(trimOrNull(row.ref_no));
+        parts.push(row.vch_no == null || String(row.vch_no) === '0' ? null : String(row.vch_no));
+        parts.push(trimOrNull(row.vch_no));
+        for (const part of parts) if (part != null) return part;
+        return '';
+    },
+
     lookupVoucherCompanyVchNoByVid(vid) {
         if (vid == null || vid === '') return '';
-        const esc = String(vid).replace(/'/g, "''");
-        const n = parseInt(String(vid), 10);
-        const idClause = !isNaN(n) && String(n) === String(vid).trim()
-            ? `(v.v_id = ${n} OR CAST(v.v_id AS TEXT) = '${esc}')`
-            : `CAST(v.v_id AS TEXT) = '${esc}'`;
         try {
-            const rows = this.query(`SELECT ${this.buildCompanyVchNoAliased('vouchers', 'v')} as vn FROM vouchers v WHERE ${idClause} LIMIT 1`);
-            if (rows.length && rows[0].vn != null && String(rows[0].vn).trim() !== '') return String(rows[0].vn).trim();
+            // Batched: preloaded vouchers table + Map, same first-match row as the old LIMIT 1 query.
+            if (!this.getColumns('vouchers').includes('v_id')) return '';
+            if (!this._voucherRowByVidCache) {
+                const map = new Map();
+                this._getTableRows('vouchers').forEach((row) => {
+                    if (row && row.v_id != null && !map.has(String(row.v_id))) map.set(String(row.v_id), row);
+                });
+                this._voucherRowByVidCache = map;
+            }
+            const trimmed = String(vid).trim();
+            const n = parseInt(String(vid), 10);
+            const key = (!isNaN(n) && String(n) === trimmed) ? String(n) : String(vid);
+            const row = this._voucherRowByVidCache.get(key);
+            if (row) {
+                const vn = this._vchNoFromRow(row, 'vouchers', false);
+                if (vn != null && String(vn).trim() !== '') return String(vn).trim();
+            }
         } catch (e) { /* ignore */ }
         return '';
     },
@@ -343,18 +562,19 @@ const BookKeeperImport = {
         const billCol = cols.includes('b_v_id') ? 'b_v_id' : (cols.includes('bill_id') ? 'bill_id' : '');
         const childCol = cols.includes('v_id') ? 'v_id' : (cols.includes('r_p_v_id') ? 'r_p_v_id' : '');
         if (!billCol || !childCol) return '';
-        const esc = String(childVId).replace(/'/g, "''");
-        const n = parseInt(String(childVId), 10);
-        const numOr = !isNaN(n) ? ` OR ${childCol} = ${n}` : '';
-        let rows = [];
-        try {
-            rows = this.query(`SELECT DISTINCT CAST(${billCol} AS TEXT) as bid FROM bill_receipt_payment WHERE ${childCol} = '${esc}'${numOr} LIMIT 8`);
-        } catch (e) {
-            return '';
+        // Batched Map lookup; DISTINCT bill ids in row order, LIMIT 8, as before.
+        const seen = new Set();
+        const bids = [];
+        for (const row of this._rowsByColumnValues('bill_receipt_payment', childCol, [childVId])) {
+            if (!row || row[billCol] == null || String(row[billCol]).trim() === '') continue;
+            const bid = String(row[billCol]);
+            if (seen.has(bid)) continue;
+            seen.add(bid);
+            bids.push(bid);
+            if (bids.length >= 8) break;
         }
-        for (const r of rows) {
-            if (!r || r.bid == null || String(r.bid).trim() === '') continue;
-            const vn = this.lookupVoucherCompanyVchNoByVid(r.bid);
+        for (const bid of bids) {
+            const vn = this.lookupVoucherCompanyVchNoByVid(bid);
             if (vn) return vn;
         }
         return '';
@@ -673,8 +893,7 @@ const BookKeeperImport = {
     hasColumn(tableName, columnName) {
         if (!this.db) return false;
         try {
-            const info = this.query(`PRAGMA table_info(${tableName})`);
-            return info.some(col => col.name === columnName);
+            return this.getColumns(tableName).includes(columnName);
         } catch (e) {
             return false;
         }
@@ -804,19 +1023,32 @@ const BookKeeperImport = {
 
     async learnHSNFromTransactions(itemName) {
         if (!itemName) return '';
-        const tables = ['sale_item', 'service_sales', 'bill_item', 'purchase_item', 'inventory_transaction'];
-        for (const table of tables) {
-            try {
-                // Try to find a row with this name that HAS an hsn_code
-                const q = `SELECT * FROM ${table} WHERE (item = '${itemName.replace(/'/g, "''")}' OR service = '${itemName.replace(/'/g, "''")}' OR item_name = '${itemName.replace(/'/g, "''")}') AND (hsn_code IS NOT NULL AND hsn_code != '') LIMIT 1`;
-                const res = this.query(q);
-                if (res.length > 0) {
-                    const hsn = this.findHSNFuzzy(res[0]);
-                    if (hsn) return hsn;
+        // Batch: build the name -> HSN map once from preloaded tables instead
+        // of running up to five SQL queries per inventory/service item.
+        // Table order and first-match rules match the old per-item queries.
+        if (!this._hsnByNameCache) {
+            const map = new Map();
+            const tables = ['sale_item', 'service_sales', 'bill_item', 'purchase_item', 'inventory_transaction'];
+            for (const table of tables) {
+                const cols = this.getColumns(table);
+                // Old query referenced all of these columns; it returned nothing if any was missing.
+                if (!['item', 'service', 'item_name', 'hsn_code'].every((c) => cols.includes(c))) continue;
+                const seenInTable = new Set();
+                for (const row of this._getTableRows(table)) {
+                    if (!row || row.hsn_code == null || row.hsn_code === '') continue;
+                    for (const nameCol of ['item', 'service', 'item_name']) {
+                        const name = row[nameCol];
+                        if (name == null || seenInTable.has(name)) continue;
+                        seenInTable.add(name);
+                        if (map.has(name)) continue;
+                        const hsn = this.findHSNFuzzy(row);
+                        if (hsn) map.set(name, hsn);
+                    }
                 }
-            } catch (e) { }
+            }
+            this._hsnByNameCache = map;
         }
-        return '';
+        return this._hsnByNameCache.get(itemName) || '';
     },
 
     /**
@@ -927,13 +1159,15 @@ const BookKeeperImport = {
 
         let imported = 0;
         let skipped = 0;
+        const chunkYield = this._makeChunkYielder();
 
-        accounts.forEach(acc => {
+        for (const acc of accounts) {
+            await chunkYield();
             // Robust Name Check
             const customerName = acc.aname || acc.account_name || acc.name || acc.customer_name || '';
             if (!customerName) {
                 skipped++;
-                return;
+                continue;
             }
             const key = this.normalizeName(customerName);
             const gstin = this._normalizeGstin(acc.tax_regn || acc.gstin || '');
@@ -1027,7 +1261,7 @@ const BookKeeperImport = {
             if (gstin) existingGstinToIndex.set(gstin, rowIndex);
             if (phoneNorm.length >= 7) existingPhoneToIndex.set(phoneNorm, rowIndex);
             if (bookkeeperAccountId) existingBkAccountIdToIndex.set(bookkeeperAccountId, rowIndex);
-        });
+        }
 
         await DataManager.saveData('customers', existingCustomers);
 
@@ -1263,6 +1497,18 @@ const BookKeeperImport = {
 
         const existingInventory = DataManager.getData('inventory') || [];
         const existingTxns = DataManager.getData('inventoryTransactions') || [];
+        // Batch: first existing inventory index per normalized name (replaces per-item findIndex scan).
+        const existingInventoryIndexByName = new Map();
+        existingInventory.forEach((inv, idx) => {
+            if (!inv || !inv.name) return;
+            const key = this.normalizeName(inv.name);
+            if (key && !existingInventoryIndexByName.has(key)) existingInventoryIndexByName.set(key, idx);
+        });
+        const chunkYield = this._makeChunkYielder();
+        if (items.length < 500) {
+            await this._preloadTablesChunked(
+                ['sale_item', 'service_sales', 'bill_item', 'purchase_item', 'inventory_transaction'], chunkYield);
+        }
         // Capture a stock snapshot so we can apply it as authoritative later.
         // (Some BK schemas don't expose all movement tables, but the stock list is always correct.)
         this._bkStockSnapshot = { byId: {}, byName: {} };
@@ -1274,6 +1520,7 @@ const BookKeeperImport = {
         let skipped = 0;
 
         for (const item of items) {
+            await chunkYield();
             // Try all likely column names for Item Name
             const itemName = (item.item || item.item_name || item.name || item.item_desc || item.product_name || '').trim();
             if (!itemName) {
@@ -1396,12 +1643,17 @@ const BookKeeperImport = {
                     source: 'bookkeeper_item_table',
                     isHidden: true
                 };
+                const inventoryLengthBefore = existingInventory.length;
                 this._upsertServiceItemFromBookKeeper(serviceCollection, existingInventory, serviceItem);
+                if (existingInventory.length > inventoryLengthBefore && normalized
+                    && !existingInventoryIndexByName.has(normalized)) {
+                    existingInventoryIndexByName.set(normalized, existingInventory.length - 1);
+                }
                 skipped++;
                 continue;
             }
 
-            const existingIdx = existingInventory.findIndex(i => this.normalizeName(i.name) === normalized);
+            const existingIdx = existingInventoryIndexByName.has(normalized) ? existingInventoryIndexByName.get(normalized) : -1;
             if (existingIdx >= 0) {
                 const existing = existingInventory[existingIdx];
                 // MERGE STRATEGY:
@@ -1445,6 +1697,9 @@ const BookKeeperImport = {
                     });
                 }
                 existingInventory.push(newItem);
+                if (normalized && !existingInventoryIndexByName.has(normalized)) {
+                    existingInventoryIndexByName.set(normalized, existingInventory.length - 1);
+                }
                 imported++;
             }
         }
@@ -1666,8 +1921,49 @@ const BookKeeperImport = {
 
         let imported = 0;
         let updated = 0;
+        const chunkYield = this._makeChunkYielder();
+
+        // Batch lookups (replace per-voucher SQL queries and linear .find() scans).
+        const customerByLowerName = new Map();
+        customers.forEach((c) => {
+            if (c && c.name && !customerByLowerName.has(c.name.toLowerCase())) {
+                customerByLowerName.set(c.name.toLowerCase(), c);
+            }
+        });
+        const expenseByBkId = new Map();
+        cachedExpenses.forEach((e) => {
+            if (e && e.bookkeeperId && !expenseByBkId.has(e.bookkeeperId)) expenseByBkId.set(e.bookkeeperId, e);
+        });
+        const invoiceByBkId = new Map();
+        cachedInvoices.forEach((i) => {
+            if (i && i.bookkeeperId && !invoiceByBkId.has(i.bookkeeperId)) invoiceByBkId.set(i.bookkeeperId, i);
+        });
+
+        let allocationIndex = null;
+        let allocationBillIdCol = '';
+        let allocationAmtCol = '';
+        const voucherRowByVid = new Map();
+        if (this.getTables().includes('bill_receipt_payment')) {
+            const brCols = this.getColumns('bill_receipt_payment');
+            allocationBillIdCol = brCols.includes('b_v_id') ? 'b_v_id' : (brCols.includes('bill_id') ? 'bill_id' : '');
+            const receiptIdCol = brCols.includes('v_id') ? 'v_id' : (brCols.includes('r_p_v_id') ? 'r_p_v_id' : '');
+            allocationAmtCol = brCols.includes('amount') ? 'amount' : 'adjusted_amount';
+            if (allocationBillIdCol && receiptIdCol && brCols.includes(allocationAmtCol)) {
+                await this._preloadTablesChunked(['bill_receipt_payment', tableName], chunkYield);
+                allocationIndex = this._getColumnIndex('bill_receipt_payment', receiptIdCol);
+                if (this.getColumns(tableName).includes('v_id')) {
+                    this._getTableRows(tableName).forEach((row) => {
+                        if (row && row.v_id != null && !voucherRowByVid.has(String(row.v_id))) {
+                            voucherRowByVid.set(String(row.v_id), row);
+                        }
+                    });
+                }
+            }
+        }
+        const displayNoForBillRow = (row, isReceiptRow) => this._vchNoFromRow(row, tableName, isReceiptRow);
 
         for (const v of vouchers) {
+            await chunkYield();
             const bkId = `BK-${v.v_id}`;
 
             const vt = String(v.v_type || '').toLowerCase();
@@ -1707,7 +2003,7 @@ const BookKeeperImport = {
             let customerId = '';
             let customerPartyId = '';
             if (bkCustomerName) {
-                const existingCust = customers.find(c => c.name.toLowerCase() === bkCustomerName.toLowerCase());
+                const existingCust = customerByLowerName.get(bkCustomerName.toLowerCase());
                 if (existingCust) {
                     customerId = existingCust.id;
                     customerPartyId = existingCust.partyId || '';
@@ -1721,6 +2017,9 @@ const BookKeeperImport = {
                             source: 'bookkeeper'
                         });
                         customers.push(newCust);
+                        if (newCust && newCust.name && !customerByLowerName.has(newCust.name.toLowerCase())) {
+                            customerByLowerName.set(newCust.name.toLowerCase(), newCust);
+                        }
                         customerId = newCust.id;
                         customerPartyId = newCust.partyId || '';
                     } catch (e) {
@@ -1745,76 +2044,68 @@ const BookKeeperImport = {
                 }
             }
 
-            // HYPER-ROBUST ALLOCATION RECOVERY
+            // HYPER-ROBUST ALLOCATION RECOVERY (batched: preloaded Map, same rows/order as per-voucher SQL)
             let linkedInvoices = [];
             let allocations = [];
 
-            if (this.getTables().includes('bill_receipt_payment')) {
+            if (allocationIndex) {
                 try {
-                    const brCols = this.getColumns('bill_receipt_payment');
-                    // b_v_id = Bill ID, v_id = Receipt ID (usually)
-                    const billIdCol = brCols.includes('b_v_id') ? 'b_v_id' : (brCols.includes('bill_id') ? 'bill_id' : '');
-                    const receiptIdCol = brCols.includes('v_id') ? 'v_id' : (brCols.includes('r_p_v_id') ? 'r_p_v_id' : '');
-                    const amtCol = brCols.includes('amount') ? 'amount' : 'adjusted_amount';
-
-                    if (billIdCol && receiptIdCol && amtCol) {
-                        const allocationsRes = this.query(`SELECT ${billIdCol} as bill_v_id, ${amtCol} as alloc_amt FROM bill_receipt_payment WHERE ${receiptIdCol} = '${v.v_id}' OR ${receiptIdCol} = ${v.v_id}`);
-                        allocationsRes.forEach(alloc => {
-                            const billVid = alloc.bill_v_id;
-                            const amt = parseFloat(alloc.alloc_amt) || 0;
-                            if (billVid && amt > 0) {
-                                let companyNo = String(billVid);
-                                const vidNum = parseInt(billVid, 10);
-                                try {
-                                    if (!isNaN(vidNum)) {
-                                        const bare = isReceipt
-                                            ? this.buildDisplayVchNoBare(tableName)
-                                            : this.buildCompanyVchNoBare(tableName);
-                                        const billLookup = this.query(`SELECT (${bare}) as display_no FROM ${tableName} WHERE v_id = ${vidNum} LIMIT 1`);
-                                        if (billLookup.length > 0 && billLookup[0].display_no != null && String(billLookup[0].display_no).trim() !== '') {
-                                            companyNo = String(billLookup[0].display_no).trim();
+                    const allocationsRes = this._lookupGroupedRows(allocationIndex, [v.v_id]);
+                    allocationsRes.forEach(alloc => {
+                        const billVid = alloc[allocationBillIdCol];
+                        const amt = parseFloat(alloc[allocationAmtCol]) || 0;
+                        if (billVid && amt > 0) {
+                            let companyNo = String(billVid);
+                            const vidNum = parseInt(billVid, 10);
+                            try {
+                                if (!isNaN(vidNum)) {
+                                    const billRow = voucherRowByVid.get(String(vidNum));
+                                    if (billRow) {
+                                        const displayNo = displayNoForBillRow(billRow, isReceipt);
+                                        if (displayNo != null && String(displayNo).trim() !== '') {
+                                            companyNo = String(displayNo).trim();
                                         }
                                     }
-                                } catch (e) { /* ignore */ }
-
-                                const bkPur = `BK-PUR-${billVid}`;
-                                const bkInv = `BK-INV-${billVid}`;
-                                const purDoc = cachedExpenses.find(e => e.bookkeeperId === bkPur);
-                                const saleDoc = cachedInvoices.find(i => i.bookkeeperId === bkInv);
-
-                                if (!isReceipt && purDoc) {
-                                    linkedInvoices.push(purDoc.id);
-                                    allocations.push({
-                                        id: purDoc.id,
-                                        billNo: companyNo,
-                                        no: companyNo,
-                                        amount: amt,
-                                        supplierBillNo: purDoc.supplierBillNo || ''
-                                    });
-                                } else if (isReceipt && saleDoc) {
-                                    const invNo = (saleDoc.invoiceNo || companyNo || saleDoc.id || '').toString().trim();
-                                    const poRef = (saleDoc.poNumber || saleDoc.referenceNo || '').toString().trim();
-                                    linkedInvoices.push(saleDoc.id);
-                                    allocations.push({
-                                        id: saleDoc.id,
-                                        invoiceNo: invNo,
-                                        billNo: invNo,
-                                        no: invNo,
-                                        amount: amt,
-                                        poRef
-                                    });
-                                } else {
-                                    linkedInvoices.push(companyNo);
-                                    allocations.push({
-                                        id: companyNo,
-                                        billNo: companyNo,
-                                        no: companyNo,
-                                        amount: amt
-                                    });
                                 }
+                            } catch (e) { /* ignore */ }
+
+                            const bkPur = `BK-PUR-${billVid}`;
+                            const bkInv = `BK-INV-${billVid}`;
+                            const purDoc = expenseByBkId.get(bkPur);
+                            const saleDoc = invoiceByBkId.get(bkInv);
+
+                            if (!isReceipt && purDoc) {
+                                linkedInvoices.push(purDoc.id);
+                                allocations.push({
+                                    id: purDoc.id,
+                                    billNo: companyNo,
+                                    no: companyNo,
+                                    amount: amt,
+                                    supplierBillNo: purDoc.supplierBillNo || ''
+                                });
+                            } else if (isReceipt && saleDoc) {
+                                const invNo = (saleDoc.invoiceNo || companyNo || saleDoc.id || '').toString().trim();
+                                const poRef = (saleDoc.poNumber || saleDoc.referenceNo || '').toString().trim();
+                                linkedInvoices.push(saleDoc.id);
+                                allocations.push({
+                                    id: saleDoc.id,
+                                    invoiceNo: invNo,
+                                    billNo: invNo,
+                                    no: invNo,
+                                    amount: amt,
+                                    poRef
+                                });
+                            } else {
+                                linkedInvoices.push(companyNo);
+                                allocations.push({
+                                    id: companyNo,
+                                    billNo: companyNo,
+                                    no: companyNo,
+                                    amount: amt
+                                });
                             }
-                        });
-                    }
+                        }
+                    });
                 } catch (e) {
                     console.warn('[Import] Error fetching allocations:', e);
                 }
@@ -1897,6 +2188,7 @@ const BookKeeperImport = {
 
         const liveInv = DataManager.getData('invoices') || [];
         for (let i = 0; i < existingVouchers.length; i++) {
+            await chunkYield();
             const ev = existingVouchers[i];
             if (!ev || ev.type !== 'receipt') continue;
             const fromBk = ev.source === 'bookkeeper' || (ev.bookkeeperId && String(ev.bookkeeperId).startsWith('BK-'));
@@ -2186,8 +2478,100 @@ const BookKeeperImport = {
 
         let imported = 0;
         let updated = 0;
+        const chunkYield = this._makeChunkYielder();
+
+        // Batch lookups (replace per-bill SQL queries and linear .find() scans).
+        const customerByLowerName = new Map();
+        customers.forEach((c) => {
+            if (c && c.name && !customerByLowerName.has(c.name.toLowerCase())) {
+                customerByLowerName.set(c.name.toLowerCase(), c);
+            }
+        });
+        const inventoryByLowerName = new Map();
+        inventory.forEach((i) => {
+            if (i && i.name && !inventoryByLowerName.has(i.name.toLowerCase())) {
+                inventoryByLowerName.set(i.name.toLowerCase(), i);
+            }
+        });
+        const existingInvoiceIndexByBkId = new Map();
+        existingInvoices.forEach((inv, idx) => {
+            if (inv && inv.bookkeeperId && !existingInvoiceIndexByBkId.has(inv.bookkeeperId)) {
+                existingInvoiceIndexByBkId.set(inv.bookkeeperId, idx);
+            }
+        });
+
+        const possibleTables = [
+            'sales', 'service_sales', 'purchases', 'po_so_item',
+            'sale_item', 'sales_item', 'voucher_item', 'vch_item',
+            'service_item', 'service_voucher_item', 'service_details',
+            'inventory_transaction', 'inventory_transactions',
+            'items', 'bill_item', 'bill_items', 'sale_details',
+            'inventory_txn', 'vch_details', 'sales_details_item',
+            'estimate_item', 'order_item', 'job_card_item',
+            'transaction_detail', 'voucher_item_detail', 'sale_item_detail'
+        ];
+        const idCols = ['v_id', 'voucher_id', 'vch_id', 'parent_id', 'ref_id', 'vouch_id', 'v_no', 'v_vchid'];
+        const vchCols = ['vch_no', 'voucher_no', 'bill_no', 'inv_no', 'invoice_no', 'reference_no', 'bill_id', 'vch_number'];
+        const taxTables = ['voucher_tax', 'tax_details', 'vch_tax'];
+        const lineTablesToPreload = possibleTables.filter((table) => {
+            const cols = this.getColumns(table);
+            return cols.some((c) => idCols.includes(c) || vchCols.includes(c));
+        });
+        await this._preloadTablesChunked(
+            [...lineTablesToPreload, ...taxTables, 'bill_receipt_payment', 'vouchers', 'item_measure', 'account_ledger'],
+            chunkYield);
+
+        // bill_receipt_payment paid totals, grouped by bill id (same sums as per-bill SQL).
+        let brIndex = null;
+        let brAmtCol = '';
+        if (this.getTables().includes('bill_receipt_payment')) {
+            const brCols = this.getColumns('bill_receipt_payment');
+            const billIdCol = brCols.includes('b_v_id') ? 'b_v_id' : (brCols.includes('bill_id') ? 'bill_id' : (brCols.includes('bill_no') ? 'bill_no' : ''));
+            brAmtCol = brCols.includes('amount') ? 'amount' : 'adjusted_amount';
+            if (billIdCol && brCols.includes(brAmtCol)) {
+                brIndex = this._getColumnIndex('bill_receipt_payment', billIdCol);
+            }
+        }
+
+        // Receipt/contra voucher totals by reference value, and set-off allocation pairs.
+        const receiptPaidByRef = new Map();
+        const setOffPairs = [];
+        let hasSetOffCol = false;
+        if (this.getTables().includes('vouchers')) {
+            const vCols = this.getColumns('vouchers');
+            const validRefCols = ['ref_no', 'reference_no', 'payment_reference', 'bill_no'].filter(c => vCols.includes(c));
+            const setOffCol = vCols.find(c => c.includes('set_off') || c.includes('setoff') || (c.includes('voucher') && c.includes('amount') && c.includes('number')));
+            hasSetOffCol = !!setOffCol;
+            const canSumReceipts = validRefCols.length > 0 && vCols.includes('v_type') && vCols.includes('amount');
+            if (canSumReceipts || setOffCol) {
+                for (const row of this._getTableRows('vouchers')) {
+                    if (!row) continue;
+                    if (canSumReceipts && /receipt|contra/i.test(String(row.v_type || ''))) {
+                        const amt = row.amount == null ? NaN : parseFloat(row.amount);
+                        if (!isNaN(amt)) {
+                            const refs = new Set();
+                            validRefCols.forEach((c) => {
+                                if (row[c] != null) refs.add(String(row[c]));
+                            });
+                            refs.forEach((ref) => {
+                                receiptPaidByRef.set(ref, (receiptPaidByRef.get(ref) || 0) + amt);
+                            });
+                        }
+                    }
+                    if (setOffCol && row[setOffCol] != null) {
+                        String(row[setOffCol]).split(/[;,]/).forEach((pair) => {
+                            const parts = pair.split(':');
+                            if (parts.length >= 2) {
+                                setOffPairs.push({ head: parts[0], amount: parseFloat(parts[1]) || 0 });
+                            }
+                        });
+                    }
+                }
+            }
+        }
 
         for (const sale of salesVouchers) {
+            await chunkYield();
             const bkId = `BK-INV-${sale.v_id}`;
             const invNo = (sale.vch_no || '').trim();
             const refPrimary = String(sale.bk_raw_ref_no || '').trim();
@@ -2202,7 +2586,7 @@ const BookKeeperImport = {
             const n = bkCustomerName.toLowerCase();
             if (!bkCustomerName || n.includes('bank') || n.includes('cash') || n.includes('petty')) continue;
             if (bkCustomerName) {
-                const existingCust = customers.find(c => c.name.toLowerCase() === bkCustomerName.toLowerCase());
+                const existingCust = customerByLowerName.get(bkCustomerName.toLowerCase());
                 if (existingCust) {
                     customerId = existingCust.id;
                     customerPartyId = existingCust.partyId || '';
@@ -2213,6 +2597,9 @@ const BookKeeperImport = {
                             name: bkCustomerName, id: CustomerManager.generateCustomerId(), source: 'bookkeeper'
                         });
                         customers.push(newCust);
+                        if (newCust && newCust.name && !customerByLowerName.has(newCust.name.toLowerCase())) {
+                            customerByLowerName.set(newCust.name.toLowerCase(), newCust);
+                        }
                         customerId = newCust.id;
                         customerPartyId = newCust.partyId || '';
                     } catch (e) { }
@@ -2224,24 +2611,18 @@ const BookKeeperImport = {
             let totalPaid = parseFloat(sale.total_paid) || 0;
             let balanceAmt = parseFloat(sale.balance_amount) || 0;
 
-            // Priority 0: Check 'bill_receipt_payment' table (Best Reliability)
-            if (this.getTables().includes('bill_receipt_payment')) {
+            // Priority 0: Check 'bill_receipt_payment' table (Best Reliability, batched Map lookup)
+            if (brIndex) {
                 try {
-                    const brCols = this.getColumns('bill_receipt_payment');
-                    // UPDATED: Check for b_v_id first (found in user schema)
-                    const billIdCol = brCols.includes('b_v_id') ? 'b_v_id' : (brCols.includes('bill_id') ? 'bill_id' : (brCols.includes('bill_no') ? 'bill_no' : ''));
-                    const amtCol = brCols.includes('amount') ? 'amount' : 'adjusted_amount';
-
-                    if (billIdCol && amtCol) {
-                        // Check both v_id and invNo to be safe
-                        const brQuery = `SELECT sum(${amtCol}) as paid FROM bill_receipt_payment WHERE ${billIdCol} = '${sale.v_id}' OR ${billIdCol} = '${invNo}'`;
-                        const brRes = this.query(brQuery);
-                        if (brRes.length > 0 && brRes[0].paid) {
-                            const foundPaid = parseFloat(brRes[0].paid);
-                            // Only add if it's not already accounted for
-                            if (totalPaid < foundPaid) totalPaid = foundPaid;
-                            balanceAmt = totalAmt - totalPaid;
-                        }
+                    const brRows = this._lookupGroupedRows(brIndex, [sale.v_id, invNo]);
+                    let foundPaid = 0;
+                    brRows.forEach((row) => {
+                        const amt = row[brAmtCol] == null ? NaN : parseFloat(row[brAmtCol]);
+                        if (!isNaN(amt)) foundPaid += amt;
+                    });
+                    if (foundPaid) {
+                        if (totalPaid < foundPaid) totalPaid = foundPaid;
+                        balanceAmt = totalAmt - totalPaid;
                     }
                 } catch (e) {
                     console.warn('[Import] Error reading bill_receipt_payment:', e);
@@ -2249,65 +2630,24 @@ const BookKeeperImport = {
             }
 
             // Check for payments in Vouchers table if not already found (for Sales -> Receipts)
-            if (totalPaid === 0 && this.getTables().includes('vouchers')) {
-                try {
-                    // Check standard reference columns
-                    const refCols = ['ref_no', 'reference_no', 'payment_reference', 'bill_no'];
-                    const vCols = this.getColumns('vouchers');
-                    const validRefCols = refCols.filter(c => vCols.includes(c));
-
-                    if (validRefCols.length > 0) {
-                        const conditions = validRefCols.map(c => `${c} = '${invNo}'`).join(' OR ');
-                        const paymentQuery = `
-                            SELECT sum(amount) as total_paid_vch 
-                            FROM vouchers 
-                            WHERE (v_type LIKE '%Receipt%' OR v_type LIKE '%Contra%') 
-                            AND (${conditions})
-                        `;
-                        const paymentResult = this.query(paymentQuery);
-                        if (paymentResult.length > 0 && paymentResult[0].total_paid_vch) {
-                            totalPaid += parseFloat(paymentResult[0].total_paid_vch);
-                            // Recalculate balance since we found more payments
-                            balanceAmt = totalAmt - totalPaid;
-                        }
-                    }
-                } catch (e) {
-                    console.warn('[Import] Error checking linked receipts:', e);
+            if (totalPaid === 0) {
+                const receiptPaid = receiptPaidByRef.get(invNo);
+                if (receiptPaid) {
+                    totalPaid += receiptPaid;
+                    balanceAmt = totalAmt - totalPaid;
                 }
             }
 
             // Priority Check: 'Set Off Voucher Number With Amount' (Explicit Link provided by User)
             // Format example: "INV1:200;INV2:100"
-            if (this.getTables().includes('vouchers')) {
-                const vTaxCols = this.getColumns('vouchers');
-                const setOffCol = vTaxCols.find(c => c.includes('set_off') || c.includes('setoff') || (c.includes('voucher') && c.includes('amount') && c.includes('number')));
-
-                if (setOffCol && totalPaid < totalAmt) {
-                    try {
-                        const setOffQuery = `SELECT ${setOffCol} as allocation_str FROM vouchers WHERE ${setOffCol} LIKE '%${invNo}%'`;
-                        const setOffRes = this.query(setOffQuery);
-
-                        let allocatedAmt = 0;
-                        setOffRes.forEach(row => {
-                            if (row.allocation_str) {
-                                // Split by comma OR semicolon for robustness
-                                const pairs = row.allocation_str.split(/[;,]/);
-                                pairs.forEach(pair => {
-                                    if (pair.includes(invNo)) {
-                                        const parts = pair.split(':');
-                                        if (parts.length >= 2 && parts[0].includes(invNo)) {
-                                            allocatedAmt += parseFloat(parts[1]) || 0;
-                                        }
-                                    }
-                                });
-                            }
-                        });
-
-                        if (allocatedAmt > 0) {
-                            totalPaid += allocatedAmt;
-                            balanceAmt = totalAmt - totalPaid;
-                        }
-                    } catch (e) { }
+            if (hasSetOffCol && totalPaid < totalAmt) {
+                let allocatedAmt = 0;
+                setOffPairs.forEach((pair) => {
+                    if (pair.head.includes(invNo)) allocatedAmt += pair.amount;
+                });
+                if (allocatedAmt > 0) {
+                    totalPaid += allocatedAmt;
+                    balanceAmt = totalAmt - totalPaid;
                 }
             }
 
@@ -2352,30 +2692,15 @@ const BookKeeperImport = {
                 console.log(`[Import] Invoice ${invNo} Final Status: ${status}`);
             }
 
-            // HYPER-ROBUST ITEM RECOVERY
+            // HYPER-ROBUST ITEM RECOVERY (batched: preloaded tables + Map indexes, same match order)
             let itemsRaw = [];
-            const possibleTables = [
-                // PRIORITY: Known tables from user's database (service_sales moved up for priority)
-                'sales', 'service_sales', 'purchases', 'po_so_item',
-                // Common variations
-                'sale_item', 'sales_item', 'voucher_item', 'vch_item',
-                'service_item', 'service_voucher_item', 'service_details',
-                'inventory_transaction', 'inventory_transactions',
-                'items', 'bill_item', 'bill_items', 'sale_details',
-                'inventory_txn', 'vch_details', 'sales_details_item',
-                'estimate_item', 'order_item', 'job_card_item',
-                'transaction_detail', 'voucher_item_detail', 'sale_item_detail'
-            ];
-            const idCols = ['v_id', 'voucher_id', 'vch_id', 'parent_id', 'ref_id', 'vouch_id', 'v_no', 'v_vchid'];
-            const vchCols = ['vch_no', 'voucher_no', 'bill_no', 'inv_no', 'invoice_no', 'reference_no', 'bill_id', 'vch_number'];
-
             for (const table of possibleTables) {
                 if (!this.getTables().includes(table)) continue;
 
                 let tableFound = false;
                 for (const idCol of idCols) {
                     if (this.hasColumn(table, idCol)) {
-                        const results = this.query(`SELECT * FROM ${table} WHERE ${idCol} = '${sale.v_id}' OR ${idCol} = ${sale.v_id}`);
+                        const results = this._rowsByColumnValues(table, idCol, [sale.v_id]);
                         if (results.length > 0) {
                             itemsRaw.push(...results);
                             console.log(`[Import] Found ${results.length} items in [${table}] via [${idCol}] for VID:${sale.v_id}`);
@@ -2390,21 +2715,19 @@ const BookKeeperImport = {
                     for (const vchCol of vchCols) {
                         if (this.hasColumn(table, vchCol)) {
                             const trimmedVchNo = invNo.replace(/^0+/, '');
-                            const results = this.query(`SELECT * FROM ${table} WHERE ${vchCol} = '${invNo}' OR ${vchCol} = '${trimmedVchNo}' OR ${vchCol} = '${numericVchNo}'`);
+                            const results = this._rowsByColumnValues(table, vchCol, [invNo, trimmedVchNo, String(numericVchNo)]);
 
                             if (results.length > 0) {
                                 itemsRaw.push(...results);
                                 tableFound = true;
                                 break;
                             } else if (!isNaN(numericVchNo)) {
-                                try {
-                                    const numResults = this.query(`SELECT * FROM ${table} WHERE CAST(${vchCol} AS INTEGER) = ${numericVchNo}`);
-                                    if (numResults.length > 0) {
-                                        itemsRaw.push(...numResults);
-                                        tableFound = true;
-                                        break;
-                                    }
-                                } catch (e) { }
+                                const numResults = this._rowsByColumnValues(table, vchCol, [numericVchNo], { castInt: true });
+                                if (numResults.length > 0) {
+                                    itemsRaw.push(...numResults);
+                                    tableFound = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2414,14 +2737,13 @@ const BookKeeperImport = {
             // Strategy 2: Disabled (was causing SQL errors with NaN values)
             // The targeted recovery in Strategy 1 is sufficient
 
-            // Exhaustive Tax Fetching
+            // Exhaustive Tax Fetching (batched Map lookups)
             let taxes = [];
-            const taxTables = ['voucher_tax', 'tax_details', 'vch_tax'];
             for (const tTable of taxTables) {
                 if (!this.getTables().includes(tTable)) continue;
                 for (const tCol of ['v_id', 'voucher_id', 'vch_id', 'parent_id', 'ref_id']) {
                     if (this.hasColumn(tTable, tCol)) {
-                        const tRes = this.query(`SELECT * FROM ${tTable} WHERE ${tCol} = '${sale.v_id}' OR ${tCol} = ${sale.v_id}`);
+                        const tRes = this._rowsByColumnValues(tTable, tCol, [sale.v_id]);
                         if (tRes.length > 0) { taxes = tRes; break; }
                     }
                 }
@@ -2450,9 +2772,9 @@ const BookKeeperImport = {
                         const lookupId = name || itemId;
                         if (lookupId) {
                             try {
-                                const resolved = this.query(`SELECT * FROM item_measure WHERE item_id = '${lookupId}' OR item = '${lookupId}' LIMIT 1`);
-                                if (resolved.length > 0) {
-                                    name = (resolved[0].item || name).trim();
+                                const resolved = this._firstRowByColumnValues('item_measure', ['item_id', 'item'], [lookupId]);
+                                if (resolved) {
+                                    name = (resolved.item || name).trim();
                                 }
                             } catch (e) { }
                         }
@@ -2462,16 +2784,19 @@ const BookKeeperImport = {
                     if ((!name || name === 'Unknown Item' || /^\d+$/.test(name)) && (item.account_id || item.ledger_id || item.ac_id)) {
                         const acId = item.account_id || item.ledger_id || item.ac_id;
                         try {
-                            const acRes = this.query(`SELECT account_name, ledger_name FROM account_ledger WHERE account_id = '${acId}' OR ledger_id = '${acId}' LIMIT 1`);
-                            if (acRes.length > 0) {
-                                name = (acRes[0].account_name || acRes[0].ledger_name || name).trim();
+                            const acCols = this.getColumns('account_ledger');
+                            const acRes = (acCols.includes('account_name') && acCols.includes('ledger_name'))
+                                ? this._firstRowByColumnValues('account_ledger', ['account_id', 'ledger_id'], [acId])
+                                : null;
+                            if (acRes) {
+                                name = (acRes.account_name || acRes.ledger_name || name).trim();
                             }
                         } catch (e) { }
                     }
 
                     if (!name) name = 'Unknown Item';
 
-                    const invItem = inventory.find(i => i.name.toLowerCase() === name.toLowerCase());
+                    const invItem = inventoryByLowerName.get(name.toLowerCase());
                     const qty = parseFloat(item.units || item.quantity || item.qty || item.qty_out || item.quantity_out || item.u_in || item.u_out || item.units_out || item.qty_in || item.Qty || 1) || 1;
 
                     let rate = this.findRateFuzzy(item) || parseFloat(item.Rate || 0);
@@ -2690,7 +3015,7 @@ const BookKeeperImport = {
             const invNoLc = invNo ? String(invNo).toLowerCase() : '';
 
             // Only merge by BookKeeper voucher id — never by invoiceNo alone (same no. for different customers)
-            let idx = existingInvoices.findIndex(i => i.bookkeeperId === bkId);
+            let idx = existingInvoiceIndexByBkId.has(bkId) ? existingInvoiceIndexByBkId.get(bkId) : -1;
             if (idx < 0 && invNoLc) {
                 idx = existingInvoices.findIndex(i =>
                     !i.bookkeeperId &&
@@ -2702,6 +3027,7 @@ const BookKeeperImport = {
             if (idx >= 0) {
                 invoice.id = existingInvoices[idx].id;
                 existingInvoices[idx] = invoice;
+                if (!existingInvoiceIndexByBkId.has(bkId)) existingInvoiceIndexByBkId.set(bkId, idx);
                 updated++;
             } else {
                 const idClash = invNoLc && existingInvoices.some(i =>
@@ -2712,6 +3038,9 @@ const BookKeeperImport = {
                     invoice.id = bkId;
                 }
                 existingInvoices.push(invoice);
+                if (!existingInvoiceIndexByBkId.has(bkId)) {
+                    existingInvoiceIndexByBkId.set(bkId, existingInvoices.length - 1);
+                }
                 imported++;
             }
         }
@@ -2892,8 +3221,91 @@ const BookKeeperImport = {
 
         let imported = 0;
         let updated = 0;
+        const chunkYield = this._makeChunkYielder();
+
+        // Batch lookups (replace per-bill SQL queries and linear .find() scans).
+        const inventoryByLowerName = new Map();
+        inventory.forEach((i) => {
+            if (i && i.name && !inventoryByLowerName.has(i.name.toLowerCase())) {
+                inventoryByLowerName.set(i.name.toLowerCase(), i);
+            }
+        });
+        const expenseIndicesByBkId = new Map();
+        const expenseIndicesByBillNo = new Map();
+        const addExpenseIndex = (map, key, idx) => {
+            if (!key) return;
+            if (!map.has(key)) map.set(key, new Set());
+            map.get(key).add(idx);
+        };
+        const removeExpenseIndex = (map, key, idx) => {
+            if (!key || !map.has(key)) return;
+            map.get(key).delete(idx);
+        };
+        const firstExpenseIndex = (map, key) => {
+            if (!key || !map.has(key) || map.get(key).size === 0) return -1;
+            return Math.min(...map.get(key));
+        };
+        existingExpenses.forEach((e, idx) => {
+            if (!e) return;
+            addExpenseIndex(expenseIndicesByBkId, e.bookkeeperId || '', idx);
+            addExpenseIndex(expenseIndicesByBillNo, (e.billNo || '').toLowerCase(), idx);
+        });
+        const txnRefKeys = new Set(existingTxns.map((t) => JSON.stringify([t && t.ref, t && t.materialId])));
+
+        const possiblePurchaseTables = [
+            'purchase_item', 'purchases_item', 'voucher_item', 'vch_item',
+            'inventory_transaction', 'inventory_transactions',
+            'items', 'bill_item', 'bill_items', 'purchase_details',
+            'inventory_txn', 'vch_details', 'purchases_details_item', 'purchases',
+            'service_purchases', 'service_sales', 'po_so_item'
+        ];
+        if (lineItemTable && !possiblePurchaseTables.includes(lineItemTable)) {
+            possiblePurchaseTables.unshift(lineItemTable);
+        }
+        const idCols = ['v_id', 'voucher_id', 'vch_id', 'parent_id', 'ref_id', 'vouch_id', 'v_no', 'p_v_id', 'purchase_id', 'pur_id', 'service_purchase_id'];
+        const vchCols = ['vch_no', 'voucher_no', 'bill_no', 'inv_no', 'invoice_no', 'reference_no', 'bill_id', 'ref_no'];
+        const lineTablesToPreload = possiblePurchaseTables.filter((table) => {
+            const cols = this.getColumns(table);
+            return cols.some((c) => idCols.includes(c) || vchCols.includes(c));
+        });
+        await this._preloadTablesChunked(
+            [...lineTablesToPreload, 'voucher_tax', 'bill_receipt_payment', 'vouchers', 'item_measure'],
+            chunkYield);
+
+        let brIndex = null;
+        let brAmtCol = '';
+        if (this.getTables().includes('bill_receipt_payment')) {
+            const brCols = this.getColumns('bill_receipt_payment');
+            const billIdCol = brCols.includes('b_v_id') ? 'b_v_id' : (brCols.includes('bill_id') ? 'bill_id' : (brCols.includes('bill_no') ? 'bill_no' : ''));
+            brAmtCol = brCols.includes('amount') ? 'amount' : 'adjusted_amount';
+            if (billIdCol && brCols.includes(brAmtCol)) {
+                brIndex = this._getColumnIndex('bill_receipt_payment', billIdCol);
+            }
+        }
+
+        const paymentPaidByRef = new Map();
+        if (this.getTables().includes('vouchers')) {
+            const vCols = this.getColumns('vouchers');
+            const validRefCols = ['ref_no', 'reference_no', 'payment_reference', 'bill_no'].filter(c => vCols.includes(c));
+            if (validRefCols.length > 0 && vCols.includes('v_type') && vCols.includes('amount')) {
+                this._getTableRows('vouchers').forEach((row, order) => {
+                    if (!row || !/payment|contra/i.test(String(row.v_type || ''))) return;
+                    const amt = row.amount == null ? NaN : parseFloat(row.amount);
+                    if (isNaN(amt)) return;
+                    const refs = new Set();
+                    validRefCols.forEach((c) => {
+                        if (row[c] != null) refs.add(String(row[c]));
+                    });
+                    refs.forEach((ref) => {
+                        if (!paymentPaidByRef.has(ref)) paymentPaidByRef.set(ref, []);
+                        paymentPaidByRef.get(ref).push({ order, amount: amt });
+                    });
+                });
+            }
+        }
 
         for (const purchase of purchaseVouchers) {
+            await chunkYield();
             const bkId = `BK-PUR-${purchase.v_id}`;
             const billNo = (purchase.vch_no || '').trim();
             const refPrimary = String(purchase.ref_no || '').trim();
@@ -2912,21 +3324,8 @@ const BookKeeperImport = {
                 ? this.resolveImportedDebitNotePurchaseRef(purchase, billNo, refPrimary, refSecondary, payRefField)
                 : '';
 
-            // HYPER-ROBUST ITEM RECOVERY FOR PURCHASES
+            // HYPER-ROBUST ITEM RECOVERY FOR PURCHASES (batched Map lookups)
             let itemsRaw = [];
-            const possiblePurchaseTables = [
-                'purchase_item', 'purchases_item', 'voucher_item', 'vch_item',
-                'inventory_transaction', 'inventory_transactions',
-                'items', 'bill_item', 'bill_items', 'purchase_details',
-                'inventory_txn', 'vch_details', 'purchases_details_item', 'purchases',
-                'service_purchases', 'service_sales', 'po_so_item'
-            ];
-            if (lineItemTable && !possiblePurchaseTables.includes(lineItemTable)) {
-                possiblePurchaseTables.unshift(lineItemTable);
-            }
-
-            const idCols = ['v_id', 'voucher_id', 'vch_id', 'parent_id', 'ref_id', 'vouch_id', 'v_no', 'p_v_id', 'purchase_id', 'pur_id', 'service_purchase_id'];
-            const vchCols = ['vch_no', 'voucher_no', 'bill_no', 'inv_no', 'invoice_no', 'reference_no', 'bill_id', 'ref_no'];
 
             // Track found IDs to avoid duplicates if aggregating across tables
             const foundItemKeys = new Set();
@@ -2946,8 +3345,8 @@ const BookKeeperImport = {
                     if (this.hasColumn(table, idCol)) {
                         try {
                             const sortCol = this.hasColumn(table, 'rowid') ? 'rowid' : (this.hasColumn(table, 'id') ? 'id' : '');
-                            const orderClause = sortCol ? ` ORDER BY ${sortCol}` : '';
-                            const results = this.query(`SELECT * FROM ${table} WHERE ${idCol} = '${purchase.v_id}' OR ${idCol} = ${purchase.v_id}${orderClause}`);
+                            const matched = this._rowsByColumnValues(table, idCol, [purchase.v_id]);
+                            const results = sortCol ? this._sortRowsLikeSqlite(matched, sortCol) : matched;
                             if (results.length > 0) {
                                 results.forEach((res, idx) => pushItemRow(table, res, idx));
                                 console.log(`[Import] Found ${results.length} purchase items in [${table}] via [${idCol}]`);
@@ -2963,12 +3362,12 @@ const BookKeeperImport = {
                     for (const vchCol of vchCols) {
                         if (this.hasColumn(table, vchCol)) {
                             const trimmedBillNo = billNo.replace(/^0+/, '');
-                            const results = this.query(`SELECT * FROM ${table} WHERE ${vchCol} = '${billNo}' OR ${vchCol} = '${trimmedBillNo}' OR ${vchCol} = '${numericBillNo}'`);
+                            const results = this._rowsByColumnValues(table, vchCol, [billNo, trimmedBillNo, String(numericBillNo)]);
                             if (results.length === 0 && !isNaN(numericBillNo)) {
                                 try {
                                     const sortCol = this.hasColumn(table, 'rowid') ? 'rowid' : (this.hasColumn(table, 'id') ? 'id' : '');
-                                    const orderClause = sortCol ? ` ORDER BY ${sortCol}` : '';
-                                    const numResults = this.query(`SELECT * FROM ${table} WHERE CAST(${vchCol} AS INTEGER) = ${numericBillNo}${orderClause}`);
+                                    const castMatched = this._rowsByColumnValues(table, vchCol, [numericBillNo], { castInt: true });
+                                    const numResults = sortCol ? this._sortRowsLikeSqlite(castMatched, sortCol) : castMatched;
                                     if (numResults.length > 0) {
                                         numResults.forEach((res, idx) => pushItemRow(table, res, idx));
                                         console.log(`[Import] Found ${numResults.length} purchase items in [${table}] via numeric [${vchCol}]`);
@@ -3014,7 +3413,7 @@ const BookKeeperImport = {
                     for (const vchCol of vchCols) {
                         if (!this.hasColumn(table, vchCol)) continue;
                         try {
-                            const refResults = this.query(`SELECT * FROM ${table} WHERE ${vchCol} = '${refNo.replace(/'/g, "''")}'`);
+                            const refResults = this._rowsByColumnValues(table, vchCol, [refNo]);
                             if (refResults.length > 0) {
                                 refResults.forEach((res, idx) => pushItemRow(table, res, `ref_${idx}`));
                             }
@@ -3031,45 +3430,33 @@ const BookKeeperImport = {
             let pPaidAmt = parseFloat(purchase.total_paid) || 0;
             const pBalAmt = parseFloat(purchase.balance_amount) || 0;
 
-            // Priority 0: Check 'bill_receipt_payment' table
-            if (this.getTables().includes('bill_receipt_payment')) {
+            // Priority 0: Check 'bill_receipt_payment' table (batched Map lookup)
+            if (brIndex) {
                 try {
-                    const brCols = this.getColumns('bill_receipt_payment');
-                    const billIdCol = brCols.includes('b_v_id') ? 'b_v_id' : (brCols.includes('bill_id') ? 'bill_id' : (brCols.includes('bill_no') ? 'bill_no' : ''));
-                    const amtCol = brCols.includes('amount') ? 'amount' : 'adjusted_amount';
-
-                    if (billIdCol && amtCol) {
-                        const brQuery = `SELECT sum(${amtCol}) as paid FROM bill_receipt_payment WHERE ${billIdCol} = '${purchase.v_id}' OR ${billIdCol} = '${purchase.vch_no}'`;
-                        const brRes = this.query(brQuery);
-                        if (brRes.length > 0 && brRes[0].paid) {
-                            const foundPaid = parseFloat(brRes[0].paid);
-                            if (pPaidAmt < foundPaid) pPaidAmt = foundPaid;
-                        }
-                    }
+                    const brRows = this._lookupGroupedRows(brIndex, [purchase.v_id, purchase.vch_no]);
+                    let foundPaid = 0;
+                    brRows.forEach((row) => {
+                        const amt = row[brAmtCol] == null ? NaN : parseFloat(row[brAmtCol]);
+                        if (!isNaN(amt)) foundPaid += amt;
+                    });
+                    if (foundPaid && pPaidAmt < foundPaid) pPaidAmt = foundPaid;
                 } catch (e) { }
             }
 
             // Priority 1: Check linked payments in Vouchers table
-            if (pPaidAmt === 0 && this.getTables().includes('vouchers')) {
-                try {
-                    const refCols = ['ref_no', 'reference_no', 'payment_reference', 'bill_no'];
-                    const vCols = this.getColumns('vouchers');
-                    const validRefCols = refCols.filter(c => vCols.includes(c));
-
-                    if (validRefCols.length > 0) {
-                        const conditions = validRefCols.map(c => `${c} = '${purchase.vch_no}' OR ${c} = '${purchase.v_id}'`).join(' OR ');
-                        const paymentQuery = `
-                            SELECT sum(amount) as total_paid_vch 
-                            FROM vouchers 
-                            WHERE (v_type LIKE '%Payment%' OR v_type LIKE '%Contra%') 
-                            AND (${conditions})
-                        `;
-                        const paymentResult = this.query(paymentQuery);
-                        if (paymentResult.length > 0 && paymentResult[0].total_paid_vch) {
-                            pPaidAmt += parseFloat(paymentResult[0].total_paid_vch);
-                        }
-                    }
-                } catch (e) { }
+            if (pPaidAmt === 0) {
+                // De-dupe by voucher row: old SQL OR counted a row once even if
+                // two reference columns matched vch_no and v_id respectively.
+                const seenOrders = new Set();
+                let linkedPaid = 0;
+                [String(purchase.vch_no), String(purchase.v_id)].forEach((ref) => {
+                    (paymentPaidByRef.get(ref) || []).forEach((entry) => {
+                        if (seenOrders.has(entry.order)) return;
+                        seenOrders.add(entry.order);
+                        linkedPaid += entry.amount;
+                    });
+                });
+                if (linkedPaid) pPaidAmt += linkedPaid;
             }
 
             if (pPaidAmt >= pTotalAmt && pTotalAmt > 0) purchaseStatus = 'paid';
@@ -3083,7 +3470,7 @@ const BookKeeperImport = {
             let taxes = [];
             if (this.getTables().includes('voucher_tax')) {
                 const taxIdCol = this.hasColumn('voucher_tax', 'v_id') ? 'v_id' : (this.hasColumn('voucher_tax', 'voucher_id') ? 'voucher_id' : '');
-                if (taxIdCol) taxes = this.query(`SELECT * FROM voucher_tax WHERE ${taxIdCol} = ${purchase.v_id}`);
+                if (taxIdCol) taxes = this._rowsByColumnValues('voucher_tax', taxIdCol, [purchase.v_id]);
             }
 
             let cgst = 0, sgst = 0, igst = 0;
@@ -3104,14 +3491,15 @@ const BookKeeperImport = {
                     const lookupId = name || itemId;
                     if (lookupId) {
                         try {
-                            const resolved = this.query(`SELECT * FROM item_measure WHERE (item_id = '${lookupId}' OR item = '${lookupId}') COLLATE NOCASE LIMIT 1`);
-                            if (resolved.length > 0) {
-                                name = (resolved[0].item || name).trim();
-                                if (!i.item_desc) i.item_desc = resolved[0].item_desc;
+                            const resolved = this._firstRowByColumnValues(
+                                'item_measure', ['item_id', 'item'], [lookupId], { caseInsensitive: true });
+                            if (resolved) {
+                                name = (resolved.item || name).trim();
+                                if (!i.item_desc) i.item_desc = resolved.item_desc;
                                 if (!i.hsn_code) {
-                                    i.hsn_code = this.findHSNFuzzy(resolved[0]);
+                                    i.hsn_code = this.findHSNFuzzy(resolved);
                                 }
-                                if (!i.u_name) i.u_name = resolved[0].u_name || resolved[0].u_measure || resolved[0].unit || resolved[0].unit_name;
+                                if (!i.u_name) i.u_name = resolved.u_name || resolved.u_measure || resolved.unit || resolved.unit_name;
                             }
                         } catch (e) { }
                     }
@@ -3132,7 +3520,7 @@ const BookKeeperImport = {
                 // SYSTEMATIC MASTER DATA LOOKUP (Inventory / Service Master)
                 if (name && name !== 'Unknown Item') {
                     // 1. Check memory-loaded inventory
-                    const matchingInv = inventory.find(inv => inv.name.toLowerCase() === name.toLowerCase());
+                    const matchingInv = inventoryByLowerName.get(name.toLowerCase());
                     if (matchingInv) {
                         if (!rowUnit && matchingInv.unit) i.u_name = matchingInv.unit;
                         if (!rowHsn && matchingInv.hsnCode) i.hsn_code = matchingInv.hsnCode;
@@ -3141,13 +3529,13 @@ const BookKeeperImport = {
                     // 2. Fallback to DB Lookup in item_measure (Master Source)
                     if (!rowUnit || rowUnit === 'nos' || !rowHsn) {
                         try {
-                            const master = this.query(`SELECT * FROM item_measure WHERE item = '${name.replace(/'/g, "''")}' COLLATE NOCASE LIMIT 1`);
-                            if (master.length > 0) {
-                                if (!rowUnit || rowUnit === 'nos') i.u_name = master[0].u_name || master[0].u_measure || master[0].unit || master[0].unit_name;
+                            const master = this._rowsByColumnValues('item_measure', 'item', [name], { caseInsensitive: true })[0];
+                            if (master) {
+                                if (!rowUnit || rowUnit === 'nos') i.u_name = master.u_name || master.u_measure || master.unit || master.unit_name;
                                 if (!rowHsn) {
-                                    i.hsn_code = this.findHSNFuzzy(master[0]);
+                                    i.hsn_code = this.findHSNFuzzy(master);
                                 }
-                                if (!i.item_desc) i.item_desc = master[0].item_desc;
+                                if (!i.item_desc) i.item_desc = master.item_desc;
                             }
                         } catch (e) { }
                     }
@@ -3343,24 +3731,36 @@ const BookKeeperImport = {
                 expense.subtotal = baseAmt;
             }
 
-            // Save/Update
-            const existingIndex = existingExpenses.findIndex(e => e.bookkeeperId === bkId || (billNo && (e.billNo || '').toLowerCase() === billNo.toLowerCase()));
+            // Save/Update (Map indexes; first match by bookkeeperId or billNo, as before)
+            const bkMatchIndex = firstExpenseIndex(expenseIndicesByBkId, bkId);
+            const billMatchIndex = billNo ? firstExpenseIndex(expenseIndicesByBillNo, billNo.toLowerCase()) : -1;
+            const existingIndex = bkMatchIndex < 0 ? billMatchIndex
+                : (billMatchIndex < 0 ? bkMatchIndex : Math.min(bkMatchIndex, billMatchIndex));
             if (existingIndex >= 0) {
-                expense.id = existingExpenses[existingIndex].id;
+                const previousExpense = existingExpenses[existingIndex] || {};
+                removeExpenseIndex(expenseIndicesByBkId, previousExpense.bookkeeperId || '', existingIndex);
+                removeExpenseIndex(expenseIndicesByBillNo, (previousExpense.billNo || '').toLowerCase(), existingIndex);
+                expense.id = previousExpense.id;
                 existingExpenses[existingIndex] = expense;
+                addExpenseIndex(expenseIndicesByBkId, expense.bookkeeperId || '', existingIndex);
+                addExpenseIndex(expenseIndicesByBillNo, (expense.billNo || '').toLowerCase(), existingIndex);
                 updated++;
             } else {
                 existingExpenses.push(expense);
+                addExpenseIndex(expenseIndicesByBkId, expense.bookkeeperId || '', existingExpenses.length - 1);
+                addExpenseIndex(expenseIndicesByBillNo, (expense.billNo || '').toLowerCase(), existingExpenses.length - 1);
                 imported++;
             }
 
             // Inventory transactions
             itemsRaw.forEach(i => {
                 const materialName = (i.item || i.item_name || i.description || '').toLowerCase();
-                const material = inventory.find(m => m.name.toLowerCase() === materialName);
+                const material = inventoryByLowerName.get(materialName);
                 if (material) {
                     const ref = expense.billNo || expense.id;
-                    if (!existingTxns.some(t => t.ref === ref && t.materialId === material.id)) {
+                    const txnKey = JSON.stringify([ref, material.id]);
+                    if (!txnRefKeys.has(txnKey)) {
+                        txnRefKeys.add(txnKey);
                         existingTxns.push({
                             id: `TXN-BK-P-${purchase.v_id}-${Math.random().toString(36).substr(2, 4)}`,
                             materialId: material.id, type: 'in', quantity: parseFloat(i.units || i.quantity) || 0,
@@ -4328,6 +4728,7 @@ const BookKeeperImport = {
                 vData.amount,
                 vData.narration
             ]);
+            this._resetImportCaches(); // in-memory DB changed; drop batch caches
             console.log(`Added voucher ${nextId} to BookKeeper DB`);
             return nextId;
         } catch (e) {
@@ -4353,6 +4754,7 @@ const BookKeeperImport = {
             this.db.close();
             this.db = null;
         }
+        this._resetImportCaches();
     },
 
     /**
