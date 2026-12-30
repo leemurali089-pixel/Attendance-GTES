@@ -666,10 +666,10 @@ const AdminModule = {
                 invN = tag.invoices;
                 vchN = tag.vouchers;
                 if (tag.invChanged) {
-                    await DataManager.saveData('invoices', tag.invoices, { skipPreSaveMerge: true });
+                    await DataManager.saveData('invoices', tag.invoices);
                 }
                 if (tag.vchChanged) {
-                    await DataManager.saveData('vouchers', tag.vouchers, { skipPreSaveMerge: true });
+                    await DataManager.saveData('vouchers', tag.vouchers);
                 }
             }
             let attN = 0;

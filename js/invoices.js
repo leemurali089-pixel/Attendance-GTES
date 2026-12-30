@@ -209,7 +209,7 @@ const InvoiceManager = {
         };
 
         invoices.push(invoice);
-        await DataManager.saveData('invoices', invoices, { skipPreSaveMerge: true });
+        await DataManager.saveData('invoices', invoices); // fresh cloud union-merge: other users' bills must not be lost
 
         // Update Challan status if linked
         if (invoice.challanId && typeof DeliveryManager !== 'undefined') {
@@ -240,7 +240,7 @@ const InvoiceManager = {
             updatedAt: new Date().toISOString()
         };
 
-        await DataManager.saveData('invoices', invoices, { skipPreSaveMerge: true });
+        await DataManager.saveData('invoices', invoices); // fresh cloud union-merge: other users' bills must not be lost
         return invoices[index];
     },
 
@@ -385,7 +385,7 @@ const InvoiceManager = {
 
         const filtered = invoices.filter(inv => inv.id !== invoiceId);
         // skipPreSaveMerge: union-merge with cloud would re-add rows still present remotely (delete must win).
-        await DataManager.saveData('invoices', filtered, { skipPreSaveMerge: true });
+        await DataManager.saveData('invoices', filtered, { skipPreSaveMerge: true, allowShrink: true }); // explicit user delete (recycle bin)
         this._balanceCache = null;
         this._lastInvoicesRef = null;
     },
