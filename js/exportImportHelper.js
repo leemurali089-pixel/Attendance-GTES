@@ -306,6 +306,11 @@ const ExportImportHelper = {
                     // Logic for "Update Existing"
                 }
 
+                if (schemaAction === 'create'
+                    && !(await this._guardFreshSchemaImport(module, allRows))) {
+                    return;
+                }
+
                 // Save headers for schema mapping
                 await DataManager.saveData('gtes_import_columns', {
                     [module]: finalHeaders
@@ -332,6 +337,52 @@ const ExportImportHelper = {
         };
 
         reader.readAsArrayBuffer(file);
+    },
+
+    /**
+     * Fresh-schema (create) import replaces a dataset: confirm with counts,
+     * snapshot first, block empty/drastic/plain-drop. Returns false = stop.
+     */
+    async _guardFreshSchemaImport(module, rows) {
+        const keyByModule = {
+            inventory: DataManager.KEYS.INVENTORY,
+            service: DataManager.KEYS.INVENTORY,
+            sales: 'invoices',
+            purchase: DataManager.KEYS.EXPENSES,
+            customers: 'customers',
+            suppliers: 'customers',
+            vendors: 'customers',
+            accounts: 'customers',
+            receipt: 'vouchers',
+            payment: 'vouchers',
+        };
+        const key = keyByModule[module];
+        if (!key) return true;
+        const current = await DataManager.loadData(key);
+        const existing = Array.isArray(current) ? current : (DataManager.getData(key) || []);
+        // Incoming estimate includes rows processImport preserves, so the
+        // plain-bill guard measures the real post-import payload.
+        let preserved = [];
+        if (key === 'invoices' && typeof DataManager._isPlainOrNonBkInvoice === 'function') {
+            preserved = existing.filter((i) => DataManager._isPlainOrNonBkInvoice(i));
+        } else if (key === 'vouchers') {
+            preserved = existing.filter((v) =>
+                (typeof DataManager.isLocalProtectedFinancialRow === 'function'
+                    && DataManager.isLocalProtectedFinancialRow(v)) || v.hasGst === false);
+        }
+        const gate = await DataManager.guardDangerousReplace({
+            title: `FRESH SCHEMA import for "${module}" will REPLACE current ${key}.\n`
+                + `File rows: ${rows.length} (grouped records may be fewer). Plain bills and LOCAL rows are preserved.`,
+            entries: [{ key, label: key, incoming: [...preserved, ...rows], existing }],
+            allowIntentionalShrink: true,
+            reason: `before_fresh_schema_import_${module}`,
+            snapshotKeys: [key],
+            snapshotDatasets: { [key]: existing },
+        });
+        if (!gate.ok && gate.cancelled) {
+            App.showNotification('Import cancelled. No data was changed.', 'info');
+        }
+        return gate.ok;
     },
 
     /**
@@ -395,7 +446,12 @@ const ExportImportHelper = {
                 break;
 
             case 'sales':
-                const existingInvoices = schemaAction === 'create' ? [] : (DataManager.getData('invoices') || []);
+                // Fresh schema still preserves plain / non-Book-Keeper bills.
+                const existingInvoices = schemaAction === 'create'
+                    ? (DataManager.getData('invoices') || []).filter(
+                        (i) => typeof DataManager._isPlainOrNonBkInvoice !== 'function'
+                            || DataManager._isPlainOrNonBkInvoice(i))
+                    : (DataManager.getData('invoices') || []);
                 const salesGroups = {};
 
                 // Line-item grouping by Voucher No
@@ -639,7 +695,13 @@ const ExportImportHelper = {
 
             case 'receipt':
             case 'payment':
-                const vouchers = schemaAction === 'create' ? [] : (DataManager.getData('vouchers') || []);
+                // Fresh schema still preserves LOCAL / plain payment entries.
+                const vouchers = schemaAction === 'create'
+                    ? (DataManager.getData('vouchers') || []).filter((v) =>
+                        (typeof DataManager.isLocalProtectedFinancialRow === 'function'
+                            && DataManager.isLocalProtectedFinancialRow(v))
+                        || v.hasGst === false)
+                    : (DataManager.getData('vouchers') || []);
                 for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
                     const row = rows[rowIdx];
                     const voucher = {
@@ -820,12 +882,6 @@ const ExportImportHelper = {
             const root = xmlDoc.getElementsByTagName("GTES_Backup")[0];
             if (!root) throw new Error("Invalid backup format: Missing GTES_Backup root element.");
 
-            if (schemaAction === 'create') {
-                if (!(await App.confirmAction("FRESH SCHEMA: This will OVERWRITE your current data with the backup. Continue?"))) {
-                    return;
-                }
-            }
-
             // Recursive function to parse back to JSON
             const parseNode = (node) => {
                 if (node.children.length === 0) return node.textContent;
@@ -875,11 +931,43 @@ const ExportImportHelper = {
                 { key: 'jobcards', data: backupData.jobcards, name: 'Job Cards' }
             ];
 
+            if (schemaAction === 'create') {
+                const seenKeys = new Set();
+                const entries = [];
+                const existingDatasets = {};
+                for (const mod of modules) {
+                    if (!mod.data || !Array.isArray(mod.data) || seenKeys.has(mod.key)) continue;
+                    seenKeys.add(mod.key);
+                    const current = await DataManager.loadData(mod.key);
+                    const existing = Array.isArray(current) ? current : (DataManager.getData(mod.key) || []);
+                    entries.push({ key: mod.key, label: mod.name, incoming: mod.data, existing });
+                    existingDatasets[mod.key] = existing;
+                }
+                if (!entries.length) {
+                    App.showNotification('No records found in XML backup. Nothing imported.', 'warning');
+                    return;
+                }
+                const gate = await DataManager.guardDangerousReplace({
+                    title: 'FRESH SCHEMA: this XML backup will OVERWRITE current data in the datasets below.',
+                    entries,
+                    allowIntentionalShrink: true,
+                    reason: 'before_xml_fresh_schema_import',
+                    snapshotKeys: entries.map((e) => e.key),
+                    snapshotDatasets: existingDatasets,
+                });
+                if (!gate.ok) {
+                    if (gate.cancelled) App.showNotification('XML import cancelled. No data was changed.', 'info');
+                    return;
+                }
+            }
+
             for (const mod of modules) {
                 if (!mod.data || !Array.isArray(mod.data)) continue;
 
                 if (schemaAction === 'create') {
-                    await DataManager.saveData(mod.key, mod.data);
+                    const ok = await DataManager.saveData(mod.key, mod.data,
+                        { skipPreSaveMerge: true, allowShrink: true });
+                    if (ok === false) throw new Error(`Save blocked for ${mod.name}`);
                 } else {
                     const existing = DataManager.getData(mod.key) || [];
                     // Simple merge by ID

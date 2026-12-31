@@ -676,6 +676,7 @@ const ReportsModule = {
         const daysInMonth = DataManager.getDaysInMonth(year, month);
         const settings = await DataManager.getSettings();
         const baseSalaries = settings.baseSalaries || {};
+        const holidayDateSet = DataManager.holidayDateSet(await DataManager.getHolidays());
         const isPayoutDone = await DataManager.isSalaryPayoutDone(year, month);
 
         // Use Promise.all to handle async map
@@ -726,7 +727,7 @@ const ReportsModule = {
                 const hours = parseFloat(record.otHours || 0) || 0;
                 const dateObj = new Date(record.date);
                 const isSunday = DataManager.isSunday(dateObj);
-                const isHoliday = DataManager.isHoliday(dateObj);
+                const isHoliday = DataManager.isHolidaySync(dateObj, holidayDateSet);
 
                 if (record.status === 'H-Working') {
                     if (isHolidayRecordOt) {

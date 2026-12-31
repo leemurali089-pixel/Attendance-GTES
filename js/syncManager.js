@@ -735,15 +735,22 @@ const SyncManager = {
     },
 
     async resetData() {
+        const inv = typeof DataManager !== 'undefined' ? await DataManager.loadData('invoices') : [];
+        const vch = typeof DataManager !== 'undefined' ? await DataManager.loadData('vouchers') : [];
+        const invArr = Array.isArray(inv) ? inv : [];
+        const plain = (typeof DataManager !== 'undefined' && DataManager._plainBillCount)
+            ? DataManager._plainBillCount(invArr) : 0;
         const ok = await App.confirmAction(
             'This will remove BookKeeper–imported accounting data and clear the Book Keeper backup connection.\n\n' +
-                'Keeps: vouchers and invoices you created in this app (tagged local / no BookKeeper id).\n\n' +
+                `Current: ${invArr.length} invoices (${plain} plain — all plain are kept), ${Array.isArray(vch) ? vch.length : 0} vouchers.\n\n` +
+                'Keeps: vouchers and invoices you created in this app (tagged local / no BookKeeper id) and ALL plain invoices.\n\n' +
+                'A protected snapshot is saved first; reset stops if that snapshot fails.\n\n' +
                 'Does NOT load demo seed data (your plain/GST vouchers are not replaced).\n\nContinue?'
         );
         if (!ok) return;
         try {
             if (window.BookKeeperImport && typeof BookKeeperImport.clearAllData === 'function') {
-                const swept = await BookKeeperImport.clearAllData({ reloadAfter: false, notifySuccess: false });
+                const swept = await BookKeeperImport.clearAllData({ reloadAfter: false, notifySuccess: false, confirmed: true });
                 if (swept === false) {
                     App.showNotification('Reset stopped: could not clear existing data safely.', 'error');
                     return;

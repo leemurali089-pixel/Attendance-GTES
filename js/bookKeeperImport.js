@@ -4141,9 +4141,21 @@ const BookKeeperImport = {
     /**
      * Confirm and Clear All BookKeeper Data
      */
+    async _clearCountsText() {
+        const inv = await DataManager.loadData('invoices');
+        const vch = await DataManager.loadData('vouchers');
+        const cust = await DataManager.loadData('customers');
+        const invArr = Array.isArray(inv) ? inv : [];
+        const plain = typeof DataManager._plainBillCount === 'function'
+            ? DataManager._plainBillCount(invArr) : 0;
+        return `Current: ${invArr.length} invoices (${plain} plain — all plain are kept), `
+            + `${Array.isArray(vch) ? vch.length : 0} vouchers, ${Array.isArray(cust) ? cust.length : 0} customers.`;
+    },
+
     async confirmClearData() {
-        if (await App.confirmAction('Delete all BookKeeper–imported data from this device?\n\nKeeps: rows tagged LOCAL (plain/GST you created in GTES) and plain invoices/vouchers without BK-* ids.\n\nRemoves: BookKeeper-tagged (BK) customers, invoices, vouchers, purchases, inventory, challans.\n\nTip: Admin → Settings → "Tag plain as LOCAL now" before reset if plain rows have no LOCAL badge.\n\nThis cannot be undone.')) {
-            await this.clearAllData();
+        const counts = await this._clearCountsText();
+        if (await App.confirmAction(`Delete all BookKeeper–imported data from this device?\n\n${counts}\n\nKeeps: rows tagged LOCAL (plain/GST you created in GTES) and ALL plain invoices.\n\nRemoves: BookKeeper-tagged (BK) customers, invoices, vouchers, purchases, inventory, challans.\n\nA protected snapshot is saved first; reset stops if that snapshot fails.\n\nTip: Admin → Settings → "Tag plain as LOCAL now" before reset if plain rows have no LOCAL badge.`)) {
+            await this.clearAllData({ confirmed: true });
         }
     },
 
@@ -4154,6 +4166,14 @@ const BookKeeperImport = {
     async clearAllData(options = {}) {
         const reloadAfter = options.reloadAfter !== false;
         const notifySuccess = options.notifySuccess !== false;
+        if (options.confirmed !== true) {
+            const counts = await this._clearCountsText();
+            const ok = await App.confirmAction(
+                `Clear all BookKeeper–imported data?\n\n${counts}\n\n`
+                + 'Keeps LOCAL rows and ALL plain invoices. A protected snapshot is saved first; '
+                + 'reset stops if that snapshot fails. Continue?');
+            if (!ok) return false;
+        }
         App.showNotification('Sweeping all BookKeeper Service & Inventory Data...', 'info');
         const noMerge = { skipPreSaveMerge: true, allowShrink: true }; // explicit admin Book Keeper clear sweep
         // Electron: many saves in a row; SyncManager can return false (cooldown / conflict) and skip
@@ -4176,17 +4196,6 @@ const BookKeeperImport = {
 
         let _bkResetSweepError = null;
         try {
-        if (typeof DataManager.snapshotProtectedCoreData === 'function') {
-            try {
-                const snap = await DataManager.snapshotProtectedCoreData('bk_reset');
-                console.log(
-                    `[BK Reset] Protected snapshot: ${snap.invoices?.length || 0} invoices, ` +
-                    `${snap.vouchers?.length || 0} vouchers, ${snap.attendance?.length || 0} attendance`
-                );
-            } catch (e) {
-                console.warn('[BK Reset] Protected snapshot failed:', e);
-            }
-        }
         // Attendance is NEVER modified by Book Keeper reset.
         // Load full collections from cloud + local union (IndexedDB included) so filters see every row; large `purchases` were often hidden from getData (LS-only) before a full load.
         const _bkResetRefreshKeys = [
@@ -4201,10 +4210,33 @@ const BookKeeperImport = {
             }
         }
 
+        // Pre-action snapshot AFTER the fresh load, verified before any save.
+        const _plainBeforeReset = typeof DataManager._plainBillCount === 'function'
+            ? DataManager._plainBillCount(DataManager.getData('invoices') || []) : 0;
+        if (typeof DataManager.snapshotProtectedCoreData === 'function') {
+            const snap = await DataManager.snapshotProtectedCoreData('bk_reset');
+            console.log(
+                `[BK Reset] Protected snapshot: ${snap.invoices?.length || 0} invoices, ` +
+                `${snap.vouchers?.length || 0} vouchers, ${snap.attendance?.length || 0} attendance`
+            );
+            if (snap.stored === false) {
+                throw new Error('Protected snapshot could not be saved — Book Keeper reset stopped, no data changed.');
+            }
+            const snapPlain = typeof DataManager._plainBillCount === 'function'
+                ? DataManager._plainBillCount(snap.invoices || []) : 0;
+            if (snapPlain < _plainBeforeReset) {
+                throw new Error(`Protected snapshot holds ${snapPlain} plain bills vs ${_plainBeforeReset} current — reset stopped, no data changed.`);
+            }
+        }
+
         // 1. Invoices (drop BK + credit notes / sales return rows that often linger after import)
         const invoices = DataManager.getData('invoices') || [];
         const keepLocalInvoice = (i) => {
             if (!i || typeof i !== 'object') return false;
+            // Plain (non-GST) bills are NEVER removed by reset, even if a
+            // stray Book Keeper tag/id ended up on the row.
+            if (typeof DataManager._invoiceBillClass === 'function'
+                && DataManager._invoiceBillClass(i) === 'plain') return true;
             if (DataManager.isLocalProtectedFinancialRow && DataManager.isLocalProtectedFinancialRow(i)) return true;
             if (DataManager.isBookkeeperFinancialRow && DataManager.isBookkeeperFinancialRow(i, 'invoices')) return false;
             if (i.source === 'bookkeeper' || i.source === 'seed' || i.bookkeeperId) return false;
@@ -4217,6 +4249,11 @@ const BookKeeperImport = {
             return false;
         };
         const cleanInvoices = invoices.filter(keepLocalInvoice);
+        const _plainAfterReset = typeof DataManager._plainBillCount === 'function'
+            ? DataManager._plainBillCount(cleanInvoices) : 0;
+        if (_plainAfterReset < _plainBeforeReset) {
+            throw new Error(`Reset would drop plain bills from ${_plainBeforeReset} to ${_plainAfterReset} — stopped, no data changed.`);
+        }
         await saveSwept('invoices', cleanInvoices, { ...noMerge, bkResetSweep: true });
 
         // 2. Vouchers (Transactions) — keep source=local and plain app receipts (no BK-*)

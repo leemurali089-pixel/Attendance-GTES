@@ -692,9 +692,20 @@ const AdminModule = {
     },
 
     async restoreProtectedCoreSnapshot() {
+        const snap = typeof DataManager.loadProtectedCoreSnapshot === 'function'
+            ? await DataManager.loadProtectedCoreSnapshot() : null;
+        if (!snap) {
+            App.showNotification('No protected snapshot found. Run Book Keeper reset once (creates snapshot) or export a backup.', 'error');
+            return;
+        }
+        const curInv = DataManager.getData('invoices') || [];
+        const curVch = DataManager.getData('vouchers') || [];
+        const curAtt = DataManager.getData(DataManager.KEYS.ATTENDANCE) || [];
         if (!(await App.confirmAction(
-            'Restore the last protected snapshot (invoices, vouchers, attendance saved before Book Keeper reset)?\n\n' +
-                'This replaces current data in those three datasets. Continue?'
+            'Restore the last protected snapshot (saved before Book Keeper reset)?\n\n' +
+                `Snapshot: ${(snap.invoices || []).length} invoices, ${(snap.vouchers || []).length} vouchers, ${(snap.attendance || []).length} attendance.\n` +
+                `Current: ${curInv.length} invoices, ${curVch.length} vouchers, ${curAtt.length} attendance.\n\n` +
+                'Snapshot rows are merged back in — current GST/BK bills, payments and attendance are NOT replaced or deleted. Continue?'
         ))) {
             return;
         }
@@ -745,9 +756,9 @@ const AdminModule = {
                 rows = DataManager.filterRowsByAccountingScope(rows, spec.storageKey, scope);
             }
         }
-        if ((kind === 'invoices' || kind === 'vouchers') && rows.length === 0) {
+        if (rows.length === 0) {
             App.showNotification(
-                `No ${spec.label} matched scope "${scope}" (BK rows excluded). ${rawCount} row(s) in file.`,
+                `No ${spec.label} matched scope "${scope}" (BK rows excluded). ${rawCount} row(s) in file. Restore stopped — current data kept.`,
                 'warning'
             );
             if (statusEl) statusEl.textContent = `No rows for scope ${scope} in ${file.name}.`;
@@ -762,22 +773,47 @@ const AdminModule = {
             });
         }
 
-        const current =
-            typeof DataManager !== 'undefined' && typeof DataManager.getData === 'function'
-                ? DataManager.getData(spec.storageKey)
-                : null;
-        const curCount = Array.isArray(current) ? current.length : 0;
+        const currentLoaded = await DataManager.loadData(spec.storageKey);
+        const current = Array.isArray(currentLoaded) ? currentLoaded
+            : (Array.isArray(DataManager.getData(spec.storageKey)) ? DataManager.getData(spec.storageKey) : []);
+        const curCount = current.length;
 
-        if (
-            !(await App.confirmAction(
-                `Restore ${spec.label} from "${file.name}"?\n\n` +
-                    `Scope: ${scope} (${rawCount} in file → ${rows.length} to import, BK excluded for plain/GST).\n` +
-                    (tagLocal ? 'Imported rows will be tagged LOCAL (protected on Book Keeper reset).\n\n' : '') +
-                    `This will REPLACE all current ${spec.label} (${curCount} row(s)).\n\n` +
-                    'Other datasets are not changed. Continue?'
-            ))
-        ) {
-            if (statusEl) statusEl.textContent = 'Restore cancelled.';
+        let payload = rows.slice();
+        if ((kind === 'invoices' || kind === 'vouchers')
+            && typeof DataManager._dedupeFinancialRecords === 'function') {
+            payload = DataManager._dedupeFinancialRecords(payload, spec.storageKey);
+        }
+        if (kind === 'attendance' && DataManager._stampAttendanceRecordsLocal) {
+            payload = DataManager._stampAttendanceRecordsLocal(payload);
+        }
+        const scoped = (kind === 'invoices' || kind === 'vouchers') && scope !== 'all';
+        if (scoped) {
+            // Scoped restore must never replace-all: union-merge the restored
+            // rows into current data so out-of-scope GST/plain bills and
+            // payment entries are preserved (plain count cannot drop).
+            payload = DataManager._mergeRecordArraysById(current, payload, spec.storageKey);
+            if (kind === 'invoices' && typeof DataManager.preservePlainNonBkInvoices === 'function') {
+                payload = DataManager.preservePlainNonBkInvoices(payload, current);
+            }
+        }
+
+        const gate = await DataManager.guardDangerousReplace({
+            title: `Restore ${spec.label} from "${file.name}"?\n`
+                + `Scope: ${scope} (${rawCount} in file → ${rows.length} to import, BK excluded for plain/GST).\n`
+                + (tagLocal && (kind === 'invoices' || kind === 'vouchers')
+                    ? 'Imported rows will be tagged LOCAL (protected on Book Keeper reset).\n' : '')
+                + (scoped
+                    ? 'Scoped restore merges into current data — nothing current is deleted.\n'
+                    : `This will REPLACE all current ${spec.label}.\n`)
+                + 'Other datasets are not changed.',
+            entries: [{ key: spec.storageKey, label: spec.label, incoming: payload, existing: current }],
+            allowIntentionalShrink: !scoped,
+            reason: `before_restore_${kind}`,
+            snapshotKeys: [spec.storageKey],
+            snapshotDatasets: { [spec.storageKey]: current },
+        });
+        if (!gate.ok) {
+            if (statusEl) statusEl.textContent = gate.cancelled ? 'Restore cancelled.' : 'Restore blocked for data safety — no data changed.';
             return;
         }
 
@@ -788,32 +824,15 @@ const AdminModule = {
 
         try {
             toast?.setProgress(10, 'Preparing…');
-            let payload = rows.slice();
-            if (
-                (kind === 'invoices' || kind === 'vouchers') &&
-                typeof DataManager._dedupeFinancialRecords === 'function'
-            ) {
-                payload = DataManager._dedupeFinancialRecords(payload, spec.storageKey);
-            }
-
-            if (typeof DataManager.wipeKeyMirrorsForReset === 'function') {
-                toast?.setProgress(35, 'Clearing local mirrors…');
-                await DataManager.wipeKeyMirrorsForReset(spec.storageKey);
-            }
-            if (typeof DataManager.invalidateDataCache === 'function') {
-                DataManager.invalidateDataCache(spec.storageKey);
-            }
-
+            // No mirror wipe: the pre-restore snapshot (taken by the guard)
+            // is the way back, and saveData overwrites cache/mirrors itself.
             toast?.setProgress(60, 'Saving restored data…');
             const saveOpts = {
                 skipPreSaveMerge: true,
-                allowProtectedWipe: true,
+                // Only a confirmed, count-checked, snapshotted all-scope
+                // restore may shrink; scoped payloads already union-merged.
+                allowShrink: !scoped,
             };
-            if (kind === 'attendance') {
-                payload = DataManager._stampAttendanceRecordsLocal
-                    ? DataManager._stampAttendanceRecordsLocal(payload)
-                    : payload;
-            }
             const ok = await DataManager.saveData(spec.storageKey, payload, saveOpts);
             if (ok === false) {
                 throw new Error('Save was blocked (sync conflict or protected-data guard). Try Sync Now, then restore again.');
@@ -870,7 +889,16 @@ const AdminModule = {
     },
 
     async clearInvoiceVoucherCacheAndReload() {
-        if (!(await App.confirmAction('Clear local cache for invoices and vouchers (IndexedDB / storage mirrors), then reload from disk and cloud. Continue?'))) return;
+        const beforeInv = await DataManager.loadData('invoices');
+        const beforeVch = await DataManager.loadData('vouchers');
+        const beforeInvArr = Array.isArray(beforeInv) ? beforeInv : [];
+        const beforeVchArr = Array.isArray(beforeVch) ? beforeVch : [];
+        const plainBefore = typeof DataManager._plainBillCount === 'function'
+            ? DataManager._plainBillCount(beforeInvArr) : 0;
+        if (!(await App.confirmAction(
+            'Clear local cache for invoices and vouchers (IndexedDB / storage mirrors), then reload from disk and cloud?\n\n'
+            + `Current: ${beforeInvArr.length} invoices (${plainBefore} plain), ${beforeVchArr.length} vouchers.\n`
+            + 'A snapshot is saved first, and rows are merged back if the reload returns fewer. Continue?'))) return;
         const toast =
             typeof App !== 'undefined' && typeof App.showTaskProgressToast === 'function'
                 ? App.showTaskProgressToast('Invoice & voucher cache', {
@@ -879,7 +907,13 @@ const AdminModule = {
                 })
                 : null;
         try {
-            toast?.setProgress(4, 'Preparing…');
+            toast?.setProgress(4, 'Saving pre-clear snapshot…');
+            await DataManager.snapshotDatasetsBeforeDanger(
+                ['invoices', 'vouchers'], 'before_cache_clear',
+                { invoices: beforeInvArr, vouchers: beforeVchArr });
+            if (typeof DataManager.snapshotProtectedCoreData === 'function') {
+                await DataManager.snapshotProtectedCoreData('before_cache_clear');
+            }
             if (typeof DataManager !== 'undefined' && typeof DataManager.wipeKeyMirrorsForReset === 'function') {
                 toast?.setProgress(12, 'Wiping invoice storage mirrors…');
                 await DataManager.wipeKeyMirrorsForReset('invoices');
@@ -891,9 +925,32 @@ const AdminModule = {
                 DataManager.invalidateDataCache('invoices');
                 DataManager.invalidateDataCache('vouchers');
                 toast?.setProgress(55, 'Loading invoices from disk / cloud…');
-                await DataManager.loadData('invoices', { forceRefresh: true });
+                const afterInv = await DataManager.loadData('invoices', { forceRefresh: true });
                 toast?.setProgress(78, 'Loading vouchers from disk / cloud…');
-                await DataManager.loadData('vouchers', { forceRefresh: true });
+                const afterVch = await DataManager.loadData('vouchers', { forceRefresh: true });
+                // Count-drop guard: an empty/shrunk reload (offline, empty
+                // cloud) must not lose plain bills or payment entries —
+                // merge the pre-clear rows back in.
+                const afterInvArr = Array.isArray(afterInv) ? afterInv : [];
+                const afterVchArr = Array.isArray(afterVch) ? afterVch : [];
+                const plainAfter = typeof DataManager._plainBillCount === 'function'
+                    ? DataManager._plainBillCount(afterInvArr) : 0;
+                if (afterInvArr.length < beforeInvArr.length || plainAfter < plainBefore) {
+                    const merged = DataManager.preservePlainNonBkInvoices(
+                        DataManager._mergeRecordArraysById(afterInvArr, beforeInvArr, 'invoices'),
+                        beforeInvArr);
+                    await DataManager.saveData('invoices', merged, { skipPreSaveMerge: true });
+                    App.showNotification(
+                        `Reload returned ${afterInvArr.length} invoices (${plainAfter} plain) vs ${beforeInvArr.length} (${plainBefore} plain) before — pre-clear rows merged back, nothing lost.`,
+                        'warning');
+                }
+                if (afterVchArr.length < beforeVchArr.length) {
+                    const mergedVch = DataManager._mergeRecordArraysById(afterVchArr, beforeVchArr, 'vouchers');
+                    await DataManager.saveData('vouchers', mergedVch, { skipPreSaveMerge: true });
+                    App.showNotification(
+                        `Reload returned ${afterVchArr.length} vouchers vs ${beforeVchArr.length} before — pre-clear payment entries merged back, nothing lost.`,
+                        'warning');
+                }
             }
             toast?.complete('Invoices and vouchers reloaded. You can close this panel.');
             if (typeof InvoicesUI !== 'undefined' && InvoicesUI.updateTable) InvoicesUI.updateTable();
@@ -1790,10 +1847,6 @@ const AdminModule = {
     async importBackup(file) {
         if (!file) return;
 
-        if (!(await App.confirmAction('WARNING: Importing a backup will OVERWRITE all current data. This cannot be undone. Are you sure?'))) {
-            return;
-        }
-
         try {
             const text = await file.text();
             let data;
@@ -1804,27 +1857,46 @@ const AdminModule = {
                 return;
             }
 
-            // Check if this is a full single-file backup (contains keys like 'gtes_users', 'gtes_attendance')
-            const isFullBackup = Object.keys(data).some(key => key.startsWith('gtes_'));
+            const isFullBackup = data && typeof data === 'object'
+                && Object.keys(data).some(key => key.startsWith('gtes_'));
 
             if (isFullBackup) {
                 console.log('Detected single-file full backup');
                 const protectedKeys = new Set(['gtes_attendance', 'invoices', 'vouchers']);
+                const toImport = Object.entries(data).filter(([key]) =>
+                    key.startsWith('gtes_') && !protectedKeys.has(key));
+                if (!toImport.length) {
+                    App.showNotification('No importable datasets in this backup (attendance/invoices/vouchers use Admin restore buttons).', 'warning');
+                    return;
+                }
+                const entries = [];
+                const existingDatasets = {};
+                for (const [key, value] of toImport) {
+                    const current = await DataManager.loadData(key);
+                    const existing = current == null ? (DataManager.getData(key) || []) : current;
+                    entries.push({ key, label: key, incoming: value, existing });
+                    existingDatasets[key] = existing;
+                }
+                const gate = await DataManager.guardDangerousReplace({
+                    title: `WARNING: Importing backup "${file.name}" will OVERWRITE the datasets below.\n`
+                        + 'Attendance, invoices and vouchers are NOT overwritten — use Admin restore buttons for those.',
+                    entries,
+                    allowIntentionalShrink: true,
+                    reason: 'before_backup_import',
+                    snapshotKeys: toImport.map(([key]) => key),
+                    snapshotDatasets: existingDatasets,
+                });
+                if (!gate.ok) {
+                    if (gate.cancelled) App.showNotification('Backup import cancelled. No data was changed.', 'info');
+                    return;
+                }
                 let successCount = 0;
-
-                for (const [key, value] of Object.entries(data)) {
-                    if (!key.startsWith('gtes_') && key !== 'invoices' && key !== 'vouchers') continue;
-                    if (protectedKeys.has(key) || key === 'invoices' || key === 'vouchers') {
-                        console.warn(`[Import] Skipped protected key '${key}' — use Admin restore buttons instead.`);
-                        continue;
-                    }
-                    if (window.electronAPI && window.electronAPI.saveData) {
-                        await window.electronAPI.saveData(key, value);
-                        successCount++;
-                    } else if (typeof DataManager !== 'undefined' && DataManager.saveData) {
-                        await DataManager.saveData(key, value, { allowProtectedWipe: true });
-                        successCount++;
-                    }
+                for (const [key, value] of toImport) {
+                    // Through DataManager guards — no direct Electron bypass.
+                    const ok = await DataManager.saveData(key, value,
+                        { skipPreSaveMerge: true, allowShrink: true });
+                    if (ok === false) throw new Error(`Save blocked for ${key}`);
+                    successCount++;
                 }
 
                 AuditManager.log('BACKUP_IMPORT', `Imported full backup from ${file.name} (attendance/invoices/vouchers skipped)`);
@@ -1832,11 +1904,8 @@ const AdminModule = {
                     `Imported ${successCount} dataset(s). Attendance, invoices, and vouchers were NOT overwritten — use Admin restore buttons.`,
                     'success'
                 );
-
-                // Reload application to reflect changes
                 setTimeout(() => window.location.reload(), 1500);
             } else {
-                // Legacy single file import or invalid format
                 App.showNotification('Invalid backup format. Please select a full backup file generated by this system.', 'error');
             }
         } catch (error) {
