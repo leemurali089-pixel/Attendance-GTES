@@ -44,7 +44,9 @@ const MemoryManager = {
                 openaiApiKey: '',
                 whisperApiKey: '',
                 deepgramApiKey: '',
-                googleSpeechApiKey: ''
+                googleSpeechApiKey: '',
+                geminiApiKey: '',
+                geminiModel: 'gemini-2.5-flash'
             };
             return raw ? { ...defaults, ...JSON.parse(raw) } : defaults;
         } catch (_) {

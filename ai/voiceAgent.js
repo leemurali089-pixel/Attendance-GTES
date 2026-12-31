@@ -480,13 +480,37 @@ const VoiceAgent = {
 
         try {
             let turn;
-            if (typeof VoiceEngine !== 'undefined' && VoiceEngine.processTranscript) {
+            const _gemini = (typeof GeminiAssistant !== 'undefined') ? GeminiAssistant : null;
+            const _yesNo = /^(yes|yeah|yep|ok|okay|sari|aama|ஆம்|no|illa|vendam|இல்லை)$/i.test(text.trim());
+            if (_gemini && _gemini.hasPendingWrite() && _yesNo) {
+                // Confirm-gated AI write (task only). No other write path exists.
+                const yes = !/^(no|illa|vendam|இல்லை)$/i.test(text.trim());
+                turn = { ok: true, result: await _gemini.confirmPendingWrite(yes), reasoning: { intent: 'gemini_task_confirm' } };
+            } else if (_gemini && _gemini.detectTaskWrite(text)) {
+                turn = { ok: true, result: _gemini.proposeWrite(_gemini.detectTaskWrite(text)), reasoning: { intent: 'gemini_task_propose' } };
+            } else if (typeof VoiceEngine !== 'undefined' && VoiceEngine.processTranscript) {
                 turn = await VoiceEngine.processTranscript(text);
             } else if (typeof AIBrain !== 'undefined' && AIBrain.processTurn) {
                 turn = await AIBrain.processTurn(text);
             } else {
                 const parsed = IntentEngine.parse(text);
                 turn = { ok: true, result: await CommandRouter.route(parsed), reasoning: { intent: parsed.intent } };
+            }
+
+            // Real Gemini fallback: only when the rule-based brain could not
+            // answer (unknown / failed) and Lee has saved a Gemini key.
+            // Read-only answers grounded in app data; existing intents and
+            // confirm flows above are untouched.
+            if (_gemini && _gemini.isConfigured() && !/^(help|yes|no)$/i.test(text.trim())) {
+                const r0 = turn.result || {};
+                const brainFailed = turn.ok === false || r0.success === false;
+                const brainUnknown = /did not understand|unknown intent|not found|puriyala/i.test(String(r0.message || ''));
+                if ((brainFailed || brainUnknown) && !r0.needConfirm) {
+                    const g = await _gemini.ask(text);
+                    if (g && g.success) {
+                        turn = { ok: true, result: g, reasoning: { intent: 'gemini_answer' } };
+                    }
+                }
             }
 
             const result = turn.result || {};

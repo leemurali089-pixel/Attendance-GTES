@@ -66,6 +66,7 @@ const VoiceDiagnostics = {
             <input type="password" id="voiceOpenaiKey" class="form-control form-control-sm mb-1" placeholder="OpenAI API key (Whisper)" value="${s.openaiApiKey ? '••••••••' : ''}">
             <input type="password" id="voiceDeepgramKey" class="form-control form-control-sm mb-1" placeholder="Deepgram API key" value="${s.deepgramApiKey ? '••••••••' : ''}">
             <input type="password" id="voiceGoogleKey" class="form-control form-control-sm mb-1" placeholder="Google Speech API key" value="${s.googleSpeechApiKey ? '••••••••' : ''}">
+            <input type="password" id="voiceGeminiKey" class="form-control form-control-sm mb-1" placeholder="Gemini API key (real AI answers)" value="${s.geminiApiKey ? '••••••••' : ''}">
             <button type="button" class="btn btn-sm btn-outline-secondary" id="voiceSaveKeysBtn">Save Keys</button>
         `;
         document.getElementById('voiceSaveKeysBtn')?.addEventListener('click', () => this._saveApiKeys());
@@ -77,9 +78,11 @@ const VoiceDiagnostics = {
         const o = document.getElementById('voiceOpenaiKey')?.value || '';
         const d = document.getElementById('voiceDeepgramKey')?.value || '';
         const g = document.getElementById('voiceGoogleKey')?.value || '';
+        const gem = document.getElementById('voiceGeminiKey')?.value || '';
         if (o && !o.includes('••')) s.openaiApiKey = o.trim();
         if (d && !d.includes('••')) s.deepgramApiKey = d.trim();
         if (g && !g.includes('••')) s.googleSpeechApiKey = g.trim();
+        if (gem && !gem.includes('••')) s.geminiApiKey = gem.trim();
         MemoryManager.saveSettings(s);
         if (typeof VoiceAgent !== 'undefined' && VoiceAgent.clearSttBlock) {
             VoiceAgent.clearSttBlock();

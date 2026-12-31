@@ -1,4 +1,4 @@
-const CACHE_NAME = 'primelogic-v31';
+const CACHE_NAME = 'primelogic-v32';
 const ASSETS = [
     'index.html',
     'manifest.json',
@@ -12,6 +12,7 @@ const ASSETS = [
     'js/vouchersUI.js',
     'css/voice-agent.css',
     'ai/voiceAgent.js',
+    'ai/geminiAssistant.js',
     'ai/speechEngine.js',
     'ai/intentEngine.js',
     'ai/commandRouter.js',
