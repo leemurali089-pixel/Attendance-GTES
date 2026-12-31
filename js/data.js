@@ -335,6 +335,163 @@ const DataManager = {
         return { ok: true };
     },
 
+    /** Record count for danger-dialog / guard comparisons (arrays, object-maps, scalars). */
+    _recordCount(value) {
+        if (Array.isArray(value)) return value.length;
+        if (value != null && typeof value === 'object') return Object.keys(value).length;
+        return value == null ? 0 : 1;
+    },
+
+    /**
+     * Guard for clear / reset / replace-all restore / cloud export-import.
+     * Blocks empty or stale overwrites and any plain-bill drop. A deliberate
+     * restore may shrink a little (allowIntentionalShrink, after the counts
+     * confirm + snapshot in guardDangerousReplace), but never drastically:
+     * below half of a dataset of 20+ rows is treated as the wrong/stale file.
+     */
+    evaluateDangerousReplace(storageKey, incoming, existing, options = {}) {
+        const key = this.resolveStorageKey(storageKey);
+        const existingCount = this._recordCount(existing);
+        const incomingCount = this._recordCount(incoming);
+        const plainExisting = key === 'invoices' ? this._plainBillCount(existing) : null;
+        const plainIncoming = key === 'invoices' ? this._plainBillCount(incoming) : null;
+        const reasons = [];
+        if (existingCount > 0 && incomingCount === 0) {
+            reasons.push(`${key}: incoming data is empty but ${existingCount} record(s) exist now — refusing to wipe.`);
+        } else if (incomingCount < existingCount) {
+            if (options.allowIntentionalShrink !== true) {
+                reasons.push(`${key}: ${incomingCount} incoming record(s) would overwrite ${existingCount} existing — stale/partial data refused. Sync/reload first, then retry.`);
+            } else if (existingCount >= 20 && incomingCount < Math.ceil(existingCount / 2)) {
+                reasons.push(`${key}: ${incomingCount} incoming record(s) vs ${existingCount} existing is a drastic drop — refusing (wrong or stale backup?).`);
+            }
+        }
+        if (plainExisting != null && plainIncoming < plainExisting) {
+            reasons.push(`invoices: plain (non-GST) bills would drop from ${plainExisting} to ${plainIncoming} — plain bills must never be lost.`);
+        }
+        return {
+            ok: reasons.length === 0,
+            reasons,
+            key,
+            existingCount,
+            incomingCount,
+            plainExisting,
+            plainIncoming,
+        };
+    },
+
+    _dangerCountLines(entries) {
+        return entries.map((e) => {
+            const plain = e.plainExisting != null
+                ? ` (plain ${e.plainExisting} → ${e.plainIncoming})` : '';
+            return `• ${e.label || e.key}: ${e.existingCount} → ${e.incomingCount}${plain}`;
+        }).join('\n');
+    },
+
+    /**
+     * Snapshot whole datasets before a dangerous replace, using the same
+     * localStorage + FileStorage (disk/cloud) mechanism as the protected-core
+     * snapshot. Throws if the snapshot could not be stored anywhere, so the
+     * caller aborts instead of proceeding without a way back.
+     */
+    async snapshotDatasetsBeforeDanger(keys, reason = 'danger_replace', datasetsByKey = null) {
+        const datasets = {};
+        const counts = {};
+        for (const rawKey of keys || []) {
+            const key = this.resolveStorageKey(rawKey);
+            let data;
+            if (datasetsByKey && Object.prototype.hasOwnProperty.call(datasetsByKey, rawKey)) {
+                data = datasetsByKey[rawKey];
+            } else if (datasetsByKey && Object.prototype.hasOwnProperty.call(datasetsByKey, key)) {
+                data = datasetsByKey[key];
+            } else {
+                data = await this.loadData(key);
+                if (data == null) data = this.getData(key);
+            }
+            datasets[key] = data == null ? [] : data;
+            counts[key] = this._recordCount(datasets[key]);
+        }
+        const snap = {
+            createdAt: new Date().toISOString(),
+            reason: String(reason || 'danger_replace'),
+            counts,
+            datasets,
+        };
+        let stored = false;
+        try {
+            localStorage.setItem('gtes_pre_danger_snapshot', JSON.stringify(snap));
+            stored = true;
+        } catch (e) {
+            console.warn('[DataManager] pre-danger snapshot localStorage failed:', e);
+        }
+        try {
+            if (typeof FileStorage !== 'undefined' && FileStorage.saveData) {
+                const ok = await FileStorage.saveData('gtes_pre_danger_snapshot', snap);
+                if (ok !== false) stored = true;
+                if (FileStorage.flushPendingCloudWrites) {
+                    await FileStorage.flushPendingCloudWrites(5000);
+                }
+            }
+        } catch (e) {
+            console.warn('[DataManager] pre-danger snapshot save failed:', e);
+        }
+        if (!stored) {
+            throw new Error('Pre-action snapshot could not be saved — action stopped so no data is lost.');
+        }
+        snap.stored = true;
+        return snap;
+    },
+
+    /**
+     * Full danger gate: count-drop evaluation → confirm dialog showing
+     * existing → incoming counts → pre-action snapshot. Returns
+     * { ok:false, blocked|cancelled, reasons } without touching data, or
+     * { ok:true, snapshot, evaluations } when it is safe to proceed.
+     * entries: [{ key, label?, incoming, existing }]
+     */
+    async guardDangerousReplace(options = {}) {
+        const entries = Array.isArray(options.entries) ? options.entries : [];
+        const evaluations = entries.map((e) => ({
+            ...this.evaluateDangerousReplace(e.key, e.incoming, e.existing, options),
+            label: e.label,
+        }));
+        const blocked = evaluations.filter((e) => !e.ok);
+        if (blocked.length) {
+            const reasons = blocked.flatMap((e) => e.reasons);
+            const msg = `⛔ Blocked for data safety:\n${reasons.join('\n')}\n\nNo data was changed.`;
+            console.warn('[DataManager] Dangerous replace blocked:', reasons);
+            if (typeof App !== 'undefined' && App.showNotification) {
+                App.showNotification(msg, 'error');
+            }
+            return { ok: false, blocked: true, reasons, evaluations };
+        }
+        if (options.confirm !== false) {
+            const title = options.title || 'Replace existing data?';
+            const message = `${title}\n\nRecord counts (existing → incoming):\n`
+                + `${this._dangerCountLines(evaluations)}\n\n`
+                + 'A snapshot of the existing data will be saved first. Continue?';
+            let confirmed = false;
+            if (typeof App !== 'undefined' && typeof App.confirmAction === 'function') {
+                confirmed = await App.confirmAction(message);
+            }
+            if (!confirmed) return { ok: false, cancelled: true, evaluations };
+        }
+        let snapshot = null;
+        if (options.snapshot !== false) {
+            const keys = options.snapshotKeys || entries.map((e) => e.key);
+            snapshot = await this.snapshotDatasetsBeforeDanger(
+                keys, options.reason || 'danger_replace', options.snapshotDatasets || null);
+            // Verify the snapshot actually holds the protected rows at risk.
+            for (const e of evaluations) {
+                const snapCount = snapshot.counts[e.key];
+                if (e.existingCount > 0 && (snapCount == null || snapCount === 0)
+                    && this.isProtectedStorageKey(e.key)) {
+                    throw new Error(`Pre-action snapshot for ${e.key} is empty — action stopped, no data changed.`);
+                }
+            }
+        }
+        return { ok: true, snapshot, evaluations };
+    },
+
     _guardProtectedDatasetSave(storageKey, payload, options = {}) {
         if (!this.isProtectedStorageKey(storageKey)) return { ok: true };
         if (options.allowProtectedWipe === true || options.bkResetSweep === true) return { ok: true };
@@ -385,8 +542,12 @@ const DataManager = {
         let vouchers = this.getData('vouchers') || [];
         if (!Array.isArray(invoices)) invoices = [];
         if (!Array.isArray(vouchers)) vouchers = [];
-        invoices = invoices.filter((i) => !this.isBookkeeperFinancialRow(i, 'invoices'));
-        vouchers = vouchers.filter((v) => !this.isBookkeeperFinancialRow(v, 'vouchers'));
+        // Keep every plain bill / plain payment entry in the snapshot, even
+        // if a stray Book Keeper tag ended up on the row.
+        invoices = invoices.filter((i) => this._invoiceBillClass(i) === 'plain'
+            || !this.isBookkeeperFinancialRow(i, 'invoices'));
+        vouchers = vouchers.filter((v) => (v && v.hasGst === false)
+            || !this.isBookkeeperFinancialRow(v, 'vouchers'));
         const attendance = await this.getAttendance();
         const snap = {
             createdAt: new Date().toISOString(),
@@ -395,25 +556,27 @@ const DataManager = {
             vouchers,
             attendance: Array.isArray(attendance) ? attendance : [],
         };
+        let stored = false;
         try {
             localStorage.setItem('gtes_protected_core_snapshot', JSON.stringify(snap));
+            stored = true;
         } catch (e) {
             console.warn('[DataManager] snapshot localStorage failed:', e);
         }
         try {
             if (typeof FileStorage !== 'undefined' && FileStorage.saveData) {
-                await FileStorage.saveData('gtes_protected_core_snapshot', snap);
+                const ok = await FileStorage.saveData('gtes_protected_core_snapshot', snap);
+                if (ok !== false) stored = true;
             }
         } catch (e) {
             console.warn('[DataManager] snapshot cloud save failed:', e);
         }
+        snap.stored = stored;
         return snap;
     },
 
-    /**
-     * Restore last protected snapshot (invoices, vouchers, attendance).
-     */
-    async restoreProtectedCoreSnapshot() {
+    /** Load the last protected-core snapshot without changing any data. */
+    async loadProtectedCoreSnapshot() {
         let snap = null;
         try {
             const raw = localStorage.getItem('gtes_protected_core_snapshot');
@@ -424,20 +587,60 @@ const DataManager = {
                 snap = await FileStorage.loadData('gtes_protected_core_snapshot');
             } catch (_) { /* ignore */ }
         }
-        if (!snap || typeof snap !== 'object') {
+        return (snap && typeof snap === 'object') ? snap : null;
+    },
+
+    /**
+     * Restore last protected snapshot (invoices, vouchers, attendance).
+     * The snapshot holds only non-Book-Keeper invoices/vouchers, so this
+     * UNION-merges it into current data — it must never replace-all and
+     * wipe GST/BK bills, payment entries, or newer attendance.
+     */
+    async restoreProtectedCoreSnapshot() {
+        const snap = await this.loadProtectedCoreSnapshot();
+        if (!snap) {
             throw new Error('No protected snapshot found. Run Book Keeper reset once (creates snapshot) or export a backup.');
         }
-        let invoices = (Array.isArray(snap.invoices) ? snap.invoices : []).map((i) =>
+        const snapInvoices = (Array.isArray(snap.invoices) ? snap.invoices : []).map((i) =>
             i && typeof i === 'object' ? { ...i, source: 'local' } : i
         );
-        let vouchers = (Array.isArray(snap.vouchers) ? snap.vouchers : []).map((v) =>
+        const snapVouchers = (Array.isArray(snap.vouchers) ? snap.vouchers : []).map((v) =>
             v && typeof v === 'object' ? { ...v, source: 'local' } : v
         );
-        let attendance = this._stampAttendanceRecordsLocal(snap.attendance || []);
+        const snapAttendance = this._stampAttendanceRecordsLocal(snap.attendance || []);
 
-        await this.saveData('invoices', invoices, { skipPreSaveMerge: true, allowProtectedWipe: true });
-        await this.saveData('vouchers', vouchers, { skipPreSaveMerge: true, allowProtectedWipe: true });
-        await this.saveData(this.KEYS.ATTENDANCE, attendance, { skipPreSaveMerge: true, allowProtectedWipe: true });
+        const curInvoices = await this.loadData('invoices');
+        const curVouchers = await this.loadData('vouchers');
+        const curAttendance = await this.getAttendance();
+        const invoices = this.preservePlainNonBkInvoices(
+            this._mergeRecordArraysById(
+                Array.isArray(curInvoices) ? curInvoices : [], snapInvoices, 'invoices'),
+            Array.isArray(curInvoices) ? curInvoices : []);
+        const vouchers = this._mergeRecordArraysById(
+            Array.isArray(curVouchers) ? curVouchers : [], snapVouchers, 'vouchers');
+        // Attendance: union by employee+date, current row wins on conflict.
+        const attByKey = new Map();
+        snapAttendance.forEach((r) => {
+            if (r && typeof r === 'object') attByKey.set(`${r.employee || ''}|${String(r.date || '').slice(0, 10)}`, r);
+        });
+        (Array.isArray(curAttendance) ? curAttendance : []).forEach((r) => {
+            if (r && typeof r === 'object') attByKey.set(`${r.employee || ''}|${String(r.date || '').slice(0, 10)}`, r);
+        });
+        const attendance = Array.from(attByKey.values());
+
+        const guard = this.evaluateDangerousReplace('invoices', invoices, curInvoices);
+        if (!guard.ok) throw new Error(guard.reasons.join(' '));
+
+        await this.snapshotDatasetsBeforeDanger(
+            ['invoices', 'vouchers', this.KEYS.ATTENDANCE], 'before_protected_snapshot_restore',
+            { invoices: curInvoices || [], vouchers: curVouchers || [], [this.KEYS.ATTENDANCE]: curAttendance || [] });
+
+        const okInv = await this.saveData('invoices', invoices, { skipPreSaveMerge: true });
+        const okVch = await this.saveData('vouchers', vouchers, { skipPreSaveMerge: true });
+        const okAtt = await this.saveData(this.KEYS.ATTENDANCE, attendance, { skipPreSaveMerge: true });
+        if (okInv === false || okVch === false || okAtt === false) {
+            throw new Error('Snapshot restore was blocked by a data-safety guard. No dataset was replaced; reload and try again.');
+        }
         if (typeof FileStorage !== 'undefined' && FileStorage.flushPendingCloudWrites) {
             await FileStorage.flushPendingCloudWrites(5000);
         }
@@ -445,6 +648,9 @@ const DataManager = {
             invoices: invoices.length,
             vouchers: vouchers.length,
             attendance: attendance.length,
+            snapshotInvoices: snapInvoices.length,
+            snapshotVouchers: snapVouchers.length,
+            snapshotAttendance: snapAttendance.length,
             createdAt: snap.createdAt,
         };
     },
@@ -1333,6 +1539,19 @@ const DataManager = {
             } else if (baseline) {
                 payload = this._mergeRecordArraysById(baseline, data, storageKey);
             }
+            // Fail closed offline: if the fresh cloud read failed, a payload
+            // smaller than what this device already holds must not overwrite.
+            if (!Array.isArray(cloudExisting)) {
+                const cached = Array.isArray(this._cache[storageKey]) ? this._cache[storageKey] : null;
+                if (cached && cached.length > 0 && payload.length < cached.length) {
+                    const reason = `Refusing to save ${storageKey}: cloud could not be checked and ${payload.length} record(s) would overwrite ${cached.length} on this device. Reconnect/reload and try again — no data was changed.`;
+                    console.warn(`[DataManager] Fail-closed save blocked for '${storageKey}':`, reason);
+                    if (typeof App !== 'undefined' && App.showNotification) {
+                        App.showNotification(reason, 'error');
+                    }
+                    return false;
+                }
+            }
             const preserveGuard = this._guardPreserveAllSave(storageKey, payload, cloudExisting, options);
             if (!preserveGuard.ok) {
                 console.warn(`[DataManager] Preserve-all save blocked for '${storageKey}':`, preserveGuard.reason);
@@ -2172,7 +2391,7 @@ const DataManager = {
             }
             const hours = parseFloat(record.otHours || 0) || 0;
             const isSunday = this.isSunday(d);
-            const isHoliday = this.isHoliday(d);
+            const isHoliday = this.isHolidaySync(d, settings && settings._holidayDateSet);
             if (record.status === 'H-Working') {
                 if (isHolidayRecordOt) b.hWorkingOtHours += hours;
                 else if (record.overTime === 'Yes') b.standardOtHours += hours;
@@ -2395,10 +2614,18 @@ const DataManager = {
             throw new Error('Invalid backup slot. Valid slots: 1, 2, 3');
         }
         const backup = await FileStorage.loadData(this._getAttendanceBackupKey(slotNum));
-        if (!Array.isArray(backup)) {
-            throw new Error(`Attendance backup slot ${slotNum} is empty`);
+        if (!Array.isArray(backup) || backup.length === 0) {
+            throw new Error(`Attendance backup slot ${slotNum} is empty — restore stopped, current attendance kept.`);
         }
-        await this.saveData(this.KEYS.ATTENDANCE, backup, { skipPreSaveMerge: true });
+        const current = await this.getAttendance();
+        const guard = this.evaluateDangerousReplace(
+            this.KEYS.ATTENDANCE, backup, current, { allowIntentionalShrink: true });
+        if (!guard.ok) throw new Error(guard.reasons.join(' '));
+        // Pre-action backup of current attendance into the rotating slots.
+        await this._createAttendanceBackupBeforeSave(backup);
+        const ok = await this.saveData(this.KEYS.ATTENDANCE, backup,
+            { skipPreSaveMerge: true, allowProtectedWipe: true });
+        if (ok === false) throw new Error('Attendance restore was blocked by a data-safety guard.');
         return backup.length;
     },
 
@@ -2448,10 +2675,36 @@ const DataManager = {
         await this.saveData(this.KEYS.HOLIDAYS, holidays);
     },
 
+    /** Set of holiday date strings (YYYY-MM-DD) for synchronous checks. */
+    holidayDateSet(holidays) {
+        const set = new Set();
+        (Array.isArray(holidays) ? holidays : []).forEach((h) => {
+            if (h && h.date) set.add(this.formatDate(new Date(h.date)));
+        });
+        return set;
+    },
+
+    /**
+     * Synchronous holiday check. Pass a prefetched holiday array/Set when
+     * available; otherwise falls back to the already-loaded cache/local
+     * mirror. Never returns a Promise (a Promise is always truthy, which
+     * misclassified every Sunday as a holiday for OT).
+     */
+    isHolidaySync(date, holidaysOrSet) {
+        if (!date || Number.isNaN(new Date(date).getTime())) return false;
+        let set = null;
+        if (holidaysOrSet instanceof Set) set = holidaysOrSet;
+        else if (Array.isArray(holidaysOrSet)) set = this.holidayDateSet(holidaysOrSet);
+        else {
+            const cached = this.getData(this.KEYS.HOLIDAYS);
+            set = this.holidayDateSet(Array.isArray(cached) ? cached : []);
+        }
+        return set.has(this.formatDate(new Date(date)));
+    },
+
     async isHoliday(date) {
         const holidays = await this.getHolidays();
-        const dateStr = this.formatDate(date);
-        return holidays.some(h => this.formatDate(new Date(h.date)) === dateStr);
+        return this.isHolidaySync(date, holidays);
     },
 
     isSunday(date) {

@@ -276,6 +276,7 @@ const SalaryModule = {
             // OPTIMIZATION: Fetch all data once to avoid repeated localStorage reads
             const allAttendance = await DataManager.getAttendance();
             const settings = await DataManager.getSettings();
+            const holidays = await DataManager.getHolidays();
             const attendanceByMonth = await DataManager.getAttendanceByMonth(this.currentYear, this.currentMonth);
 
             // OPTIMIZATION: Group attendance by employee to avoid O(N*M) filtering in the loop
@@ -305,6 +306,8 @@ const SalaryModule = {
                 settings: settings,
                 baseSalaries: settings.baseSalaries || {},
                 salaryPayouts: settings.salaryPayouts || {}, // Pre-fetch payout status
+                holidays: holidays,
+                holidayDateSet: DataManager.holidayDateSet(holidays),
                 canManage: await UserManager.hasPermission(UserManager.PERMISSIONS.MANAGE_SALARY)
             };
 
@@ -317,7 +320,8 @@ const SalaryModule = {
                 if (this.currentRenderId !== renderId) return; // Cancelled
 
                 const batch = employees.slice(i, i + batchSize);
-                const html = batch.map(emp => this._generateRowHTML(emp, context)).join('');
+                const html = (await Promise.all(
+                    batch.map(emp => this._generateRowHTML(emp, context)))).join('');
 
                 tbody.insertAdjacentHTML('beforeend', html);
 
@@ -336,7 +340,11 @@ const SalaryModule = {
         }
     },
 
-    _generateRowHTML(emp, context) {
+    async _generateRowHTML(emp, context) {
+        // Holiday set prefetched by caller; await it here if a caller did not.
+        const holidayDateSet = (context && context.holidayDateSet)
+            || DataManager.holidayDateSet(
+                (context && context.holidays) || await DataManager.getHolidays());
         // OPTIMIZATION: Use pre-grouped attendance from map
         const empAttendance = context.attendanceMap.get(emp.name) || [];
 
@@ -388,7 +396,7 @@ const SalaryModule = {
             const hours = parseFloat(record.otHours || 0) || 0;
             const dateObj = new Date(record.date);
             const isSunday = DataManager.isSunday(dateObj);
-            const isHoliday = DataManager.isHoliday(dateObj);
+            const isHoliday = DataManager.isHolidaySync(dateObj, holidayDateSet);
 
             if (record.status === 'H-Working') {
                 if (isHolidayRecordOt) {
@@ -454,13 +462,14 @@ const SalaryModule = {
         const sOtPay = otBreakdown.sOtPay || 0;
         const sOtRate = otBreakdown.sOtRate || 0;
 
-        // Get advance info
-        const totalAdvance = DataManager.getTotalAdvanceForEmployee(emp.name, this.currentYear, this.currentMonth);
-
-        // Check if payout is already finalized for this month
-        const isPayoutDone = DataManager.isSalaryPayoutDone(this.currentYear, this.currentMonth);
-        const storedDebit = DataManager.getDebitedAdvance(emp.name, this.currentYear, this.currentMonth);
-        const remainingBalance = DataManager.getRemainingAdvanceBalance(emp.name, this.currentYear, this.currentMonth);
+        // Get advance info (all async — must await, a Promise showed ₹0,
+        // never deducted the debit, and made payout look always done)
+        const [totalAdvance, isPayoutDone, storedDebit, remainingBalance] = await Promise.all([
+            DataManager.getTotalAdvanceForEmployee(emp.name, this.currentYear, this.currentMonth),
+            DataManager.isSalaryPayoutDone(this.currentYear, this.currentMonth),
+            DataManager.getDebitedAdvance(emp.name, this.currentYear, this.currentMonth),
+            DataManager.getRemainingAdvanceBalance(emp.name, this.currentYear, this.currentMonth),
+        ]);
 
         const esiDeduction = this._getESIDeduction(baseSalary, emp);
         // Calculate salary before advance deduction
@@ -469,7 +478,11 @@ const SalaryModule = {
         let debitToApply = 0;
         let finalRemaining = remainingBalance;
 
-        // Only use stored debit if payout is done
+        // Salary flow (Lee): table always shows FULL salary before payout.
+        // At payout Lee manually inputs the advance amount to deduct
+        // (ReportsModule payout review); that manual debit is stored and
+        // only then reflected here. This display fix does not change the
+        // manual deduction input or payout/payslip calculation.
         if (isPayoutDone && storedDebit > 0) {
             debitToApply = storedDebit;
             // When payout is done, the remainingBalance already has the debit subtracted
@@ -649,6 +662,7 @@ const SalaryModule = {
         const attendance = await DataManager.getAttendanceByMonth(this.currentYear, this.currentMonth);
         const empAttendance = attendance.filter(a => a.employee === employee.name);
         const settings = await DataManager.getSettings();
+        const holidayDateSet = DataManager.holidayDateSet(await DataManager.getHolidays());
         const baseSalary = DataManager.getEffectiveBaseSalary(employee, this.currentYear, this.currentMonth, settings.baseSalaries);
 
         // Calculate components (simplified for brevity, should match _generateRowHTML)
@@ -682,7 +696,7 @@ const SalaryModule = {
             const hours = parseFloat(record.otHours || 0) || 0;
             const dateObj = new Date(record.date);
             const isSunday = DataManager.isSunday(dateObj);
-            const isHoliday = DataManager.isHoliday(dateObj);
+            const isHoliday = DataManager.isHolidaySync(dateObj, holidayDateSet);
 
             if (record.status === 'H-Working') {
                 if (isHolidayRecordOt) hWorkingSpecialOtHours += hours;
@@ -785,11 +799,13 @@ const SalaryModule = {
         modal.show(); // Show loading first
 
         try {
-            const [employees, allAttendance, settings] = await Promise.all([
+            const [employees, allAttendance, settings, holidays] = await Promise.all([
                 DataManager.getEmployees(),
                 DataManager.getAttendance(),
-                DataManager.getSettings()
+                DataManager.getSettings(),
+                DataManager.getHolidays()
             ]);
+            const holidayDateSet = DataManager.holidayDateSet(holidays);
 
             const employee = employees.find(e => e.name === employeeName);
 
@@ -832,9 +848,9 @@ const SalaryModule = {
                         empAttendance = Array.from(uniqueMap.values());
 
                         console.log(`Month ${i} Attendance (Unique):`, empAttendance.length);
-                        const filteredAttendance = this._filterAttendanceByStatus(empAttendance, statusType);
+                        const filteredAttendance = this._filterAttendanceByStatus(empAttendance, statusType, holidayDateSet);
 
-                        htmlContent += this._renderStatusCalendar(filteredAttendance, statusType, startYear, startMonth);
+                        htmlContent += this._renderStatusCalendar(filteredAttendance, statusType, startYear, startMonth, holidayDateSet);
                         htmlContent += '<hr class="my-3">';
 
                         // Move to previous month
@@ -854,8 +870,8 @@ const SalaryModule = {
                     });
                     empAttendance = Array.from(uniqueMap.values());
 
-                    const filteredAttendance = this._filterAttendanceByStatus(empAttendance, statusType);
-                    htmlContent = this._renderStatusCalendar(filteredAttendance, statusType, this.currentYear, this.currentMonth);
+                    const filteredAttendance = this._filterAttendanceByStatus(empAttendance, statusType, holidayDateSet);
+                    htmlContent = this._renderStatusCalendar(filteredAttendance, statusType, this.currentYear, this.currentMonth, holidayDateSet);
                 }
             } else {
                 // Monthly Employee (Standard)
@@ -870,8 +886,8 @@ const SalaryModule = {
                 });
                 empAttendance = Array.from(uniqueMap.values());
 
-                const filteredAttendance = this._filterAttendanceByStatus(empAttendance, statusType);
-                htmlContent = this._renderStatusCalendar(filteredAttendance, statusType, this.currentYear, this.currentMonth);
+                const filteredAttendance = this._filterAttendanceByStatus(empAttendance, statusType, holidayDateSet);
+                htmlContent = this._renderStatusCalendar(filteredAttendance, statusType, this.currentYear, this.currentMonth, holidayDateSet);
             }
 
             modalBody.innerHTML = htmlContent || '<div class="alert alert-warning">No data found</div>';
@@ -882,12 +898,12 @@ const SalaryModule = {
         }
     },
 
-    _filterAttendanceByStatus(attendance, statusType) {
+    _filterAttendanceByStatus(attendance, statusType, holidayDateSet) {
         return attendance.filter(record => {
             const hours = parseFloat(record.otHours || 0) || 0;
             const dateObj = new Date(record.date);
             const isSunday = DataManager.isSunday(dateObj);
-            const isHoliday = DataManager.isHoliday(dateObj);
+            const isHoliday = DataManager.isHolidaySync(dateObj, holidayDateSet);
 
             // Determine specific OT type for this record (Logic from _generateRowHTML)
             let isHOt = (record.status === 'H-Working' && record.overTime === 'H-Working');
@@ -928,7 +944,7 @@ const SalaryModule = {
         });
     },
 
-    _renderStatusCalendar(attendance, statusType, year, month) {
+    _renderStatusCalendar(attendance, statusType, year, month, holidayDateSet) {
         const targetYear = year !== undefined ? year : this.currentYear;
         const targetMonth = month !== undefined ? month : this.currentMonth;
 
@@ -985,7 +1001,7 @@ const SalaryModule = {
 
             const date = new Date(targetYear, targetMonth, day);
             const isRelevant = relevantDates.has(day);
-            const isHoliday = DataManager.isHoliday(date) || DataManager.isSunday(date);
+            const isHoliday = DataManager.isHolidaySync(date, holidayDateSet) || DataManager.isSunday(date);
 
             let dayClass = 'calendar-day justify-content-center flex-column';
             let style = '';

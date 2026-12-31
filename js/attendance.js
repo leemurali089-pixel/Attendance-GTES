@@ -800,7 +800,7 @@ const AttendanceModule = {
         this.renderDatePickerCalendar();
     },
 
-    renderDatePickerCalendar() {
+    async renderDatePickerCalendar() {
         const monthInput = document.getElementById('datePickerMonth');
         if (!monthInput) return;
 
@@ -812,6 +812,7 @@ const AttendanceModule = {
         const firstDay = new Date(year, month - 1, 1).getDay();
         const calendar = document.getElementById('datePickerCalendar');
         if (!calendar) return;
+        const holidayDateSet = DataManager.holidayDateSet(await DataManager.getHolidays());
 
         let html = '<div class="premium-calendar">';
 
@@ -839,7 +840,7 @@ const AttendanceModule = {
             const date = new Date(year, month - 1, day);
             const dateStr = DataManager.formatDate(date);
             const isSelected = this.selectedDates.includes(dateStr);
-            const isHoliday = DataManager.isHoliday(date) || DataManager.isSunday(date);
+            const isHoliday = DataManager.isHolidaySync(date, holidayDateSet) || DataManager.isSunday(date);
             const isToday = date.getTime() === today.getTime();
 
             let classes = ['calendar-day'];
@@ -1087,7 +1088,7 @@ const AttendanceModule = {
         this.calculateOTHours();
     },
 
-    calculateOTHours() {
+    async calculateOTHours() {
         const checkIn = document.getElementById('attendanceCheckIn').value;
         const checkOut = document.getElementById('attendanceCheckOut').value;
         let status = document.getElementById('attendanceStatus').value;
@@ -1107,7 +1108,7 @@ const AttendanceModule = {
 
         const date = new Date(dateStr);
         const workedHours = DataManager.calculateHours(checkIn, checkOut);
-        const isHoliday = DataManager.isHoliday(date);
+        const isHoliday = await DataManager.isHoliday(date);
         const isSunday = DataManager.isSunday(date);
         const otHours = DataManager.calculateOTHours(workedHours, status, overTime, isHoliday, isSunday);
         document.getElementById('attendanceOTHours').value = otHours.toFixed(2);
